@@ -1,0 +1,446 @@
+#!/usr/bin/env bash
+# sent-from-my-pi: operate the email agent on the server, and move your setup to it from your own machine.
+# Server:  setup | login | check | start | stop | restart | status | logs | run | send | inject | sync | import | update
+# Laptop:  export --to user@host ...   (needs only bash, tar, ssh; works on macOS bash 3.2)
+# Keep this file bash-3.2 compatible: no associative arrays, no mapfile, no ${x,,}.
+set -euo pipefail
+
+SELF=$0
+while [ -L "$SELF" ]; do L=$(readlink "$SELF"); case "$L" in /*) SELF=$L ;; *) SELF=$(dirname "$SELF")/$L ;; esac; done
+APP=$(cd "$(dirname "$SELF")/.." && pwd)
+CONF_DIR=${SFMP_CONFIG_DIR:-$HOME/.config/sent-from-my-pi}
+CONFIG=$CONF_DIR/config.env
+AGENT_ENV=$CONF_DIR/agent.env
+DATA=${SFMP_DATA_DIR:-$HOME/.local/share/sent-from-my-pi}
+STATE_DIR=${SFMP_STATE_DIR:-$HOME/.local/state/sent-from-my-pi}
+PY=$DATA/venv/bin/python
+UNIT=sent-from-my-pi
+export PATH="$HOME/.local/bin:$PATH"
+
+say() { printf '%s\n' "$*"; }
+die() { printf 'error: %s\n' "$*" >&2; exit 1; }
+tty_ok() { [ -z "${SFMP_NONINTERACTIVE:-}" ] && ( : <>/dev/tty ) 2>/dev/null; }
+
+# ---- config file helpers: KEY=value lines, no quoting, no shell expansion (the files are never sourced), mode 600.
+# A value may also be in one pair of matching quotes (hand edits); readers strip that pair only.
+conf_get() { [ -f "$2" ] || return 0; sed -n "s/^$1=//p" "$2" | tail -1 | sed "s/^'\(.*\)'\$/\1/; s/^\"\(.*\)\"\$/\1/"; }
+conf_set() { # conf_set KEY VALUE FILE
+  local f=$3 tmp; mkdir -p "$(dirname "$f")"; chmod 700 "$(dirname "$f")"; touch "$f"; chmod 600 "$f"
+  tmp=$(mktemp "$f.XXXX"); grep -v "^$1=" "$f" > "$tmp" || true
+  printf '%s=%s\n' "$1" "$2" >> "$tmp"; chmod 600 "$tmp"; mv "$tmp" "$f"
+}
+# shellcheck disable=SC2163  # export "KEY=value" on purpose
+env_from() { # export each KEY=value line of a file (no eval)
+  local line; [ -f "$1" ] || return 0
+  while IFS= read -r line; do case "$line" in [A-Za-z_]*=*) export "$line" ;; esac; done < "$1"
+}
+
+# ask KEY "Question" [default] [secret]: value from env SFMP_<KEY>, else the config, else the prompt.
+ask() {
+  local key=$1 q=$2 def=${3:-} secret=${4:-} env_v cur v
+  env_v=$(eval "printf '%s' \"\${SFMP_$key:-}\"")
+  cur=$(conf_get "$key" "$CONFIG")
+  [ -n "$env_v" ] && { conf_set "$key" "$env_v" "$CONFIG"; return 0; }
+  [ -n "$cur" ] && def=$cur
+  if ! tty_ok; then
+    [ -n "$def" ] || is_optional "$key" || die "$key is required (set SFMP_$key, or run setup in a terminal)"
+    conf_set "$key" "$def" "$CONFIG"; return 0
+  fi
+  if [ -n "$secret" ]; then
+    printf '%s%s: ' "$q" "$([ -n "$def" ] && echo ' [keep current]')" >/dev/tty
+    IFS= read -rs v </dev/tty; printf '\n' >/dev/tty
+  else
+    printf '%s%s: ' "$q" "$([ -n "$def" ] && echo " [$def]")" >/dev/tty
+    IFS= read -r v </dev/tty
+  fi
+  v=${v:-$def}
+  [ -n "$v" ] || is_optional "$key" || die "$key is required"
+  conf_set "$key" "$v" "$CONFIG"
+}
+
+is_optional() { case "$1" in FALLBACK_MODEL|SYNC_REPOS) return 0 ;; *) return 1 ;; esac; }
+
+yes_no() { # yes_no "Question" default(y|n) -> 0 for yes
+  local a d=$2; tty_ok || { [ "$d" = y ]; return; }
+  printf '%s [%s]: ' "$1" "$([ "$d" = y ] && echo Y/n || echo y/N)" >/dev/tty; IFS= read -r a </dev/tty
+  a=${a:-$d}; case "$a" in y|Y|yes) return 0 ;; *) return 1 ;; esac
+}
+
+user_bus() { # systemctl --user from su/sudo/ssh sessions
+  if [ -z "${XDG_RUNTIME_DIR:-}" ] && [ -d "/run/user/$(id -u)" ]; then export XDG_RUNTIME_DIR=/run/user/$(id -u); fi
+  if [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then export DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus; fi
+}
+has_systemd() { [ -z "${SFMP_NO_SYSTEMD:-}" ] || return 1; user_bus; command -v systemctl >/dev/null && systemctl --user show-environment >/dev/null 2>&1; }
+
+# ---- setup wizard ----
+preset() { # mail presets: IMAP host/port, SMTP host/port, note
+  case "$1" in
+    gmail)    echo "imap.gmail.com 993 smtp.gmail.com 465 Use an app password: https://myaccount.google.com/apppasswords (2-step verification must be on)." ;;
+    fastmail) echo "imap.fastmail.com 993 smtp.fastmail.com 465 Use an app password: Settings -> Privacy & Security -> App passwords." ;;
+    migadu)   echo "imap.migadu.com 993 smtp.migadu.com 465 Use the mailbox password." ;;
+    zoho)     echo "imap.zoho.com 993 smtp.zoho.com 465 Turn on IMAP access in Zoho Mail settings; use an app password if 2FA is on." ;;
+    yandex)   echo "imap.yandex.com 993 smtp.yandex.com 465 Use an app password (id.yandex.com -> Security -> App passwords)." ;;
+    icloud)   echo "imap.mail.me.com 993 smtp.mail.me.com 587 Use an app-specific password (account.apple.com)." ;;
+    *)        echo "" ;;
+  esac
+}
+
+cmd_setup() {
+  [ "$(uname -s)" = Linux ] || die "setup runs on the Linux server. On your own machine use: sent-from-my-pi export --to user@host"
+  mkdir -p "$CONF_DIR"; chmod 700 "$CONF_DIR"; touch "$CONFIG"; chmod 600 "$CONFIG"
+  say "sent-from-my-pi setup. Values go to $CONFIG (mode 600). Press Enter to keep a value in [brackets]."
+  say ""
+  say "1/5 MAILBOX OF THE AGENT. Use a new mailbox that only the agent reads (not your own)."
+  ask AGENT_ADDRESS "Agent email address (for example pi@yourdomain.com)"
+  ask AGENT_NAME "Display name" "Pi"
+  ask MAIL_PROVIDER "Provider: gmail, fastmail, migadu, zoho, yandex, icloud, resend or other" "gmail"
+  local p; p=$(conf_get MAIL_PROVIDER "$CONFIG")
+  if [ "$p" = resend ]; then
+    conf_set MAIL_IN resend "$CONFIG"; conf_set MAIL_OUT resend "$CONFIG"
+    say "Resend: the agent domain needs Resend receiving (MX) and sending. Key: https://resend.com/api-keys (full access)."
+    ask RESEND_API_KEY "Resend API key" "" secret
+  else
+    conf_set MAIL_IN imap "$CONFIG"; conf_set MAIL_OUT smtp "$CONFIG"
+    local pr; pr=$(preset "$p")
+    if [ -n "$pr" ]; then
+      set -- $pr; say "Preset $p: IMAP $1:$2, SMTP $3:$4."; shift 4; say "$*"
+      pr=$(preset "$p")
+      ask IMAP_HOST "IMAP host" "$(echo "$pr" | cut -d' ' -f1)"; ask IMAP_PORT "IMAP port" "$(echo "$pr" | cut -d' ' -f2)"
+      ask SMTP_HOST "SMTP host" "$(echo "$pr" | cut -d' ' -f3)"; ask SMTP_PORT "SMTP port (465 = TLS, 587 = STARTTLS)" "$(echo "$pr" | cut -d' ' -f4)"
+    else
+      ask IMAP_HOST "IMAP host"; ask IMAP_PORT "IMAP port" 993; ask SMTP_HOST "SMTP host"; ask SMTP_PORT "SMTP port (465 = TLS, 587 = STARTTLS)" 465
+    fi
+    ask IMAP_USER "Login name" "$(conf_get AGENT_ADDRESS "$CONFIG")"
+    ask IMAP_PASSWORD "Password (app password)" "" secret
+  fi
+  say ""
+  say "2/5 WHO MAY GIVE TASKS. Only mail from these addresses with a valid DKIM signature runs the agent."
+  ask ALLOWED_SENDERS "Your email addresses, separated by commas"
+  ask ADMIN "Address for service notices" "$(conf_get ALLOWED_SENDERS "$CONFIG" | tr ',' '\n' | head -1 | tr -d ' ')"
+  if [ -z "${SFMP_DKIM_REQUIRE_TO:-}" ] && yes_no "Do you send from Microsoft 365 / Outlook? (Its DKIM does not sign the To header.)" n; then
+    conf_set DKIM_REQUIRE_TO 0 "$CONFIG"
+  elif [ -n "${SFMP_DKIM_REQUIRE_TO:-}" ]; then conf_set DKIM_REQUIRE_TO "$SFMP_DKIM_REQUIRE_TO" "$CONFIG"
+  fi
+  say ""
+  say "3/5 WORKSPACE. The agent works in this folder. It can be a git repo (see 'sync')."
+  ask WORKSPACE "Workspace folder" "$HOME/workspace"
+  local ws; ws=$(conf_get WORKSPACE "$CONFIG"); ws=${ws/#\~/$HOME}; conf_set WORKSPACE "$ws" "$CONFIG"; mkdir -p "$ws"
+  if [ ! -d "$ws/.git" ] && [ -z "$(ls -A "$ws" 2>/dev/null)" ]; then
+    local url=${SFMP_WORKSPACE_REPO:-}
+    if [ -z "$url" ] && tty_ok; then printf 'Git URL to clone into the workspace (Enter to skip): ' >/dev/tty; IFS= read -r url </dev/tty; fi
+    [ -z "$url" ] || git clone "$url" "$ws" || say "warning: clone failed. Set up git access (see README, GIT ACCESS) and clone by hand."
+  fi
+  trust_dir "$ws"
+  say ""
+  say "4/5 MODEL. Pi runs the agent. Any model that Pi can use works: a subscription sign-in or an API key."
+  cmd_login_menu
+  # other settings (README, CONFIG): taken from SFMP_<KEY> when set, for an agent that runs setup without a terminal
+  local k v
+  for k in IMAP_TLS IMAP_FOLDER SMTP_TLS SMTP_USER SMTP_PASSWORD EXTRA_AGENT_ADDRESSES DKIM_SELECTORS MODEL_ALIASES \
+           TELEGRAM_BOT_TOKEN TELEGRAM_CHAT_ID SIGNATURE POLL WORKERS TURN_HOURS MAX_AGE_HOURS EXTRA_PATH SYNC_REPOS SYNC_ALLOW_MAIN; do
+    v=SFMP_$k; [ -z "${!v:-}" ] || conf_set "$k" "${!v}" "$CONFIG"
+  done
+  say ""
+  say "5/5 SERVICE"
+  [ -f "$CONF_DIR/system-prompt.md" ] || cp "$APP/bridge/system-prompt.md" "$CONF_DIR/system-prompt.md"
+  touch "$AGENT_ENV"; chmod 600 "$AGENT_ENV"
+  say "The agent instructions are in $CONF_DIR/system-prompt.md. Edit them when you want."
+  "$PY" "$APP/bridge/bridge.py" check || say "Fix the FAIL lines above, then run: sent-from-my-pi check"
+  if has_systemd; then
+    install_units; systemctl --user enable --now "$UNIT" >/dev/null; say "Service started: systemctl --user status $UNIT"
+  else
+    say "No systemd user session here. Start the agent with: nohup sent-from-my-pi run >> $STATE_DIR/run.log 2>&1 &"
+  fi
+  if [ -n "$(conf_get SYNC_REPOS "$CONFIG")" ] || yes_no "Commit and push the workspace to git every 15 minutes (sync)?" n; then
+    [ -n "$(conf_get SYNC_REPOS "$CONFIG")" ] || conf_set SYNC_REPOS "$ws" "$CONFIG"
+    has_systemd && { install_units; systemctl --user enable --now "$UNIT-sync.timer" >/dev/null; say "Sync timer on: $(conf_get SYNC_REPOS "$CONFIG")"; }
+  fi
+  say ""
+  say "Done. Send an email from $(conf_get ALLOWED_SENDERS "$CONFIG" | cut -d, -f1) to $(conf_get AGENT_ADDRESS "$CONFIG")."
+  say "To bring your skills, Pi settings and keys from your own machine, run there:"
+  say "  sent-from-my-pi export --to <your-ssh-login>@$(hostname -f 2>/dev/null || hostname) --as $(id -un) --dry-run"
+}
+
+trust_dir() { # pi project trust for the workspace (print mode cannot ask)
+  local t=$HOME/.pi/agent/trust.json; mkdir -p "$(dirname "$t")"
+  node -e 'const fs=require("fs"),[f,d]=process.argv.slice(1);let j={};try{j=JSON.parse(fs.readFileSync(f))}catch{};j[fs.realpathSync(d)]=true;fs.writeFileSync(f,JSON.stringify(j,null,2)+"\n")' "$t" "$1"
+}
+
+cmd_login_menu() {
+  local how=${SFMP_LOGIN:-}
+  if [ -z "$how" ] && tty_ok; then
+    say "  a) subscription sign-in through Pi (ChatGPT/Codex, GitHub Copilot, SuperGrok, Google AI Ultra, Kimi, ...)"
+    say "  b) API key (OpenAI, Anthropic, OpenRouter, Gemini, xAI, DeepSeek, ...)"
+    say "  c) Claude subscription (Pro/Max) through Claude Code (package pi-claude-agent-sdk)"
+    say "  d) skip: Pi already has a login here (for example auth.json from 'export --with-pi-auth')"
+    printf 'Choose a, b, c or d [d]: ' >/dev/tty; IFS= read -r how </dev/tty
+  fi
+  case "${how:-d}" in
+    a) local prov=${SFMP_PROVIDER:-}
+       [ -n "$prov" ] || { printf 'Provider id (openai-codex, openai, github-copilot, xai, google-ai-ultra, kimi-coding, meta): ' >/dev/tty; IFS= read -r prov </dev/tty; }
+       pi auth login "$prov" --no-browser ;;
+    b) local var=${SFMP_KEY_VAR:-} key=${SFMP_KEY_VALUE:-}
+       [ -n "$var" ] || { printf 'Variable name (OPENAI_API_KEY, ANTHROPIC_API_KEY, OPENROUTER_API_KEY, GEMINI_API_KEY, XAI_API_KEY, ...): ' >/dev/tty; IFS= read -r var </dev/tty; }
+       [ -n "$key" ] || { printf 'Key: ' >/dev/tty; IFS= read -rs key </dev/tty; printf '\n' >/dev/tty; }
+       conf_set "$var" "$key" "$AGENT_ENV" ;;
+    c) setup_claude ;;
+    d) : ;;
+    *) die "unknown choice $how" ;;
+  esac
+  say "Models that Pi can use now (first 40):"
+  ( env_from "$AGENT_ENV"; pi --list-models 2>/dev/null | head -40 ) || true
+  ask MODEL "Model for the agent, provider/model (for example xai/grok-4.7, claude-bridge/claude-opus-5-5)"
+  ask FALLBACK_MODEL "Fallback model on a usage limit (Enter for none)" ""
+}
+
+setup_claude() {
+  say "Your own Claude subscription, for your own use. Anthropic does not permit one subscription to serve other people."
+  command -v claude >/dev/null || npm install -g --prefix "$HOME/.local" --silent @anthropic-ai/claude-code
+  pi list 2>/dev/null | grep -q pi-claude-agent-sdk || pi install npm:pi-claude-agent-sdk
+  node -e 'const fs=require("fs"),f=process.argv[1];let j={};try{j=JSON.parse(fs.readFileSync(f))}catch{};j.pathToClaudeCodeExecutable=process.argv[2];j.provider=Object.assign({strictMcpConfig:true},j.provider);fs.writeFileSync(f,JSON.stringify(j,null,2)+"\n")' \
+    "$HOME/.pi/agent/claude-bridge.json" "$(command -v claude)"
+  say "Sign in to Anthropic in Pi: open the link on any computer, approve, paste the code back here."
+  pi auth login anthropic --no-browser
+  [ -n "$(conf_get MODEL "$CONFIG")" ] || conf_set MODEL claude-bridge/claude-opus-5-5 "$CONFIG"
+}
+
+# ---- systemd units ----
+install_units() {
+  local d=$HOME/.config/systemd/user; mkdir -p "$d"
+  cat > "$d/$UNIT.service" <<EOF
+[Unit]
+Description=sent-from-my-pi: Pi email agent (one Pi session per email thread)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=$PY -I $APP/bridge/bridge.py
+Restart=always
+RestartSec=15
+# A stop also stops a running Pi turn; the next start continues it in the same session.
+KillMode=control-group
+MemoryMax=${SFMP_MEMORY_MAX:-75%}
+
+[Install]
+WantedBy=default.target
+EOF
+  cat > "$d/$UNIT-sync.service" <<EOF
+[Unit]
+Description=sent-from-my-pi: commit and push the agent's git repos
+
+[Service]
+Type=oneshot
+Environment=PATH=$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=$APP/bin/sent-from-my-pi sync
+EOF
+  cat > "$d/$UNIT-sync.timer" <<EOF
+[Unit]
+Description=sent-from-my-pi: git sync every 15 minutes
+
+[Timer]
+OnCalendar=*:0/15
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+  systemctl --user daemon-reload
+}
+
+# ---- git sync ----
+cmd_sync() {
+  local repos r br out n fail=0
+  repos=$(conf_get SYNC_REPOS "$CONFIG")
+  [ -n "$repos" ] || { say "SYNC_REPOS is empty in $CONFIG: nothing to sync."; return 0; }
+  for r in $(echo "$repos" | tr ',' ' '); do
+    r=${r/#\~/$HOME}
+    ( cd "$r" 2>/dev/null || { note "sync: $r does not exist"; exit 1; }
+      br=$(git branch --show-current)
+      [ -n "$br" ] || { note "sync $r: detached HEAD, skipped"; exit 1; }
+      case "$br" in main|master) [ "$(conf_get SYNC_ALLOW_MAIN "$CONFIG")" = 1 ] || { note "sync $r: on $br; set SYNC_ALLOW_MAIN=1 or use a branch such as 'agent'"; exit 1; } ;; esac
+      { [ -e .git/rebase-merge ] || [ -e .git/rebase-apply ] || [ -e .git/MERGE_HEAD ]; } && { note "sync $r: rebase or merge in progress, skipped"; exit 1; }
+      git add -A
+      if ! git diff --cached --quiet; then
+        if command -v gitleaks >/dev/null && ! out=$(gitleaks protect --staged --redact --no-banner 2>&1); then
+          git reset -q; note "sync $r: gitleaks blocked the commit, nothing pushed. $(echo "$out" | grep -E 'File:|RuleID:' | head -6 | tr '\n' ' ')"; exit 1
+        fi
+        n=$(git diff --cached --name-only | wc -l | tr -d ' ')
+        git -c user.name="${GIT_AUTHOR_NAME:-sent-from-my-pi}" -c user.email="${GIT_AUTHOR_EMAIL:-$(conf_get AGENT_ADDRESS "$CONFIG")}" \
+          commit -q --no-verify -m "auto: $(hostname -s) $(date -u +'%F %H:%M') UTC ($n files)"
+      fi
+      git fetch -q origin "$br" 2>/dev/null || { git ls-remote --exit-code origin "refs/heads/$br" >/dev/null 2>&1 && { note "sync $r: fetch failed"; exit 1; }; }
+      if git rev-parse -q --verify "origin/$br" >/dev/null && [ -n "$(git rev-list "HEAD..origin/$br")" ]; then
+        git rebase -q "origin/$br" || { git rebase --abort; note "sync $r: rebase on origin/$br has conflicts; resolve by hand"; exit 1; }
+      fi
+      if ! git rev-parse -q --verify "origin/$br" >/dev/null || [ -n "$(git rev-list "origin/$br..HEAD")" ]; then
+        git push -q origin "$br" || { note "sync $r: push failed"; exit 1; }
+      fi
+      say "sync $r ($br): ok"
+    ) || fail=1
+  done
+  return $fail
+}
+note() { say "$*" >&2; [ -x "$PY" ] && "$PY" -I "$APP/bridge/bridge.py" notify "$*" >/dev/null 2>&1 || true; }
+
+# ---- export (your machine) -> import (server) ----
+cmd_export() {
+  local to="" out="" as=agent with_auth=0 dry=0 items="" secrets="" repos="" envs="" s
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --to) to=$2; shift ;; --out) out=$2; shift ;; --as) as=$2; shift ;;
+      --secret) secrets="$secrets
+$2"; shift ;;
+      --include) items="$items
+$2"; shift ;;
+      --repo|--sync-repo) repos="$repos
+$1 $2"; shift ;;
+      --agent-env) envs="$envs
+$2"; shift ;;
+      --with-pi-auth) with_auth=1 ;; --dry-run) dry=1 ;;
+      -h|--help) sed -n '/^## export/,/^## /p' "$APP/README.md" 2>/dev/null || say "see README: EXPORT"; return 0 ;;
+      *) die "unknown option $1" ;;
+    esac; shift
+  done
+  [ -n "$to$out" ] || [ $dry = 1 ] || die "use --to user@host (stream over ssh), --out file.tgz, or --dry-run"
+  cd "$HOME"
+  # Pi config: settings, models, context, extensions, prompts, skills, themes. Not sessions, not npm (Pi reinstalls packages).
+  for s in .pi/agent/settings.json .pi/agent/models.json .pi/agent/AGENTS.md .pi/agent/extensions .pi/agent/prompts \
+           .pi/agent/skills .pi/agent/themes .pi/agent/mcp.json .pi/agent/claude-bridge.json .agents/skills .claude/skills; do
+    [ -e "$s" ] && items="$items
+$s"
+  done
+  [ $with_auth = 1 ] && [ -e .pi/agent/auth.json ] && secrets="$secrets
+.pi/agent/auth.json"
+  # skill folders and local packages that settings.json names
+  if [ -f .pi/agent/settings.json ] && command -v node >/dev/null; then
+    items="$items
+$(node -e '
+const fs=require("fs"),path=require("path"),h=process.env.HOME,base=path.join(h,".pi/agent");
+const j=JSON.parse(fs.readFileSync(path.join(base,"settings.json")));
+const out=[];
+for (const s of j.skills||[]) out.push(s.replace(/^~/,h));
+for (const p of j.packages||[]) { const s=typeof p==="string"?p:p.source; if(!/^(npm:|git:|https?:)/.test(s)) out.push(path.resolve(base,s.replace(/^~/,h))); }
+for (const p of out) if (fs.existsSync(p)) console.log(p);')"
+  fi
+  # one list, home-relative, unique, inside $HOME only
+  tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT   # global: the trap runs after this function returns
+  printf '%s\n' "$items" | sed "s#^~/##; s#^$HOME/##" | grep -v '^$' | sort -u > "$tmp/items"
+  printf '%s\n' "$secrets" | sed "s#^~/##; s#^$HOME/##" | grep -v '^$' | sort -u > "$tmp/secrets"
+  if grep -q '^/' "$tmp/items" "$tmp/secrets"; then die "only paths inside $HOME can be exported: $(grep -h '^/' "$tmp/items" "$tmp/secrets" | head -3 | tr '\n' ' ')"; fi
+  while read -r s; do [ -e "$s" ] || die "secret file not found: ~/$s"; done < "$tmp/secrets"
+  mkdir -p "$tmp/.sent-from-my-pi-import"
+  { echo "OLD_HOME=$HOME"; printf '%s\n' "$repos" | grep -v '^$' | sed 's/^/REPO /' || true; } > "$tmp/.sent-from-my-pi-import/manifest"
+  cp "$tmp/secrets" "$tmp/.sent-from-my-pi-import/secrets"
+  for s in $envs; do s=${s/#\~/$HOME}; cat "$s" >> "$tmp/.sent-from-my-pi-import/agent.env"; done
+  say "EXPORT from $HOME"
+  say "Files and folders (symlinks resolved; .git, node_modules, __pycache__ left out):"; sed 's/^/  ~\//' "$tmp/items"
+  say "Secret files (mode 600 on the server):"; [ -s "$tmp/secrets" ] && sed 's/^/  ~\//' "$tmp/secrets" || say "  (none: add --secret ~/path for each key file)"
+  [ -s "$tmp/.sent-from-my-pi-import/agent.env" ] && say "Agent env lines: $(grep -c = "$tmp/.sent-from-my-pi-import/agent.env") (from --agent-env)"
+  [ -z "$repos" ] || { say "Git repos to clone on the server:"; printf '%s\n' "$repos" | grep -v '^$' | sed 's/^/  /'; }
+  [ $dry = 1 ] && return 0
+  if [ -t 0 ]; then printf 'Send this to %s? [y/N]: ' "${to:-$out}"; read -r s; case "$s" in y|Y|yes) ;; *) die "stopped" ;; esac; fi
+  cat "$tmp/items" "$tmp/secrets" | sort -u > "$tmp/all"
+  pack() { tar -czhf - --exclude=.git --exclude=node_modules --exclude=__pycache__ --exclude=.DS_Store \
+             -C "$tmp" .sent-from-my-pi-import -C "$HOME" -T "$tmp/all"; }
+  if [ -n "$out" ]; then
+    ( umask 077; pack > "$out" ); say "Wrote $out. Copy it to the server, then run there: sent-from-my-pi import $out"
+  else
+    local remote='.local/bin/sent-from-my-pi import -'
+    case "$to" in "$as"@*) ;; *) remote="sudo -iu $as $remote" ;; esac
+    pack | ssh "$to" "$remote"
+  fi
+}
+
+cmd_import() {
+  local src=${1:--} old line kind url path f
+  tmp=$(mktemp -d); trap 'rm -rf "$tmp" "$tmp.meta"' EXIT; chmod 700 "$tmp"
+  if [ "$src" = - ]; then tar -xzf - -C "$tmp"; else tar -xzf "$src" -C "$tmp"; fi
+  [ -f "$tmp/.sent-from-my-pi-import/manifest" ] || die "not a sent-from-my-pi export"
+  old=$(sed -n 's/^OLD_HOME=//p' "$tmp/.sent-from-my-pi-import/manifest")
+  mv "$tmp/.sent-from-my-pi-import" "$tmp.meta"
+  # keep the server's own login when the export has none
+  ( cd "$tmp" && cp -a . "$HOME/" )
+  while read -r f; do [ -n "$f" ] && [ -e "$HOME/$f" ] && chmod -R go-rwx "$HOME/$f"; done < "$tmp.meta/secrets"
+  [ -d "$HOME/.claude/secrets" ] && chmod 700 "$HOME/.claude/secrets"
+  # absolute paths of the old machine -> this home
+  for f in "$HOME"/.pi/agent/*.json; do [ -f "$f" ] && [ -n "$old" ] && sed -i "s#$old#$HOME#g" "$f"; done
+  if [ -f "$tmp.meta/agent.env" ]; then
+    while IFS= read -r line; do
+      line=${line#export }
+      case "$line" in [A-Za-z_]*=*) conf_set "${line%%=*}" "$(printf '%s' "${line#*=}" | sed "s/^'\(.*\)'\$/\1/; s/^\"\(.*\)\"\$/\1/")" "$AGENT_ENV" ;; esac
+    done < "$tmp.meta/agent.env"
+  fi
+  grep '^REPO ' "$tmp.meta/manifest" | while read -r _ kind url; do
+    path=${url#*=}; [ "$path" != "$url" ] && url=${url%%=*} || path=$(basename "$url" .git)
+    path=${path/#\~/$HOME}; case "$path" in /*) ;; *) path=$HOME/$path ;; esac
+    [ -d "$path/.git" ] || git clone -q "$url" "$path" || say "warning: clone of $url failed (git access?)"
+    if [ "$kind" = --sync-repo ]; then
+      local cur; cur=$(conf_get SYNC_REPOS "$CONFIG"); case " $cur " in *" $path "*) ;; *) conf_set SYNC_REPOS "$(echo "$cur $path" | sed 's/^ //')" "$CONFIG" ;; esac
+    fi
+  done
+  rm -rf "$tmp.meta"
+  pi update --extensions >/dev/null 2>&1 || say "note: run 'pi update --extensions' to install the Pi packages from settings.json"
+  say "Imported into $HOME."
+  node -e '
+const fs=require("fs"),h=process.env.HOME,miss=new Set();
+for (const f of fs.readdirSync(h+"/.pi/agent").filter(f=>f.endsWith(".json")&&f!=="auth.json"&&f!=="trust.json")) {
+  const t=fs.readFileSync(h+"/.pi/agent/"+f,"utf8");
+  for (const m of t.matchAll(/"((?:~|\/)[^"]+)"/g)) { const p=m[1].replace(/^~/,h); if(!fs.existsSync(p)) miss.add(f+": "+m[1]); }
+}
+if (miss.size) { console.log("Paths in Pi config that do not exist on this server (fix by hand or --include them):"); for (const m of miss) console.log("  "+m); }' 2>/dev/null || true
+}
+
+# ---- service ----
+cmd_service() {
+  has_systemd || die "no systemd user session. Use: sent-from-my-pi run"
+  case "$1" in
+    logs) journalctl --user -u "$UNIT" -n "${2:-100}" -f ;;
+    status) systemctl --user --no-pager status "$UNIT" | head -12; systemctl --user --no-pager list-timers "$UNIT-sync.timer" 2>/dev/null | head -3 ;;
+    *) install_units; systemctl --user "$1" "$UNIT" ;;
+  esac
+}
+
+cmd_update() {
+  git -C "$APP" pull --ff-only
+  "$DATA/venv/bin/pip" install -q --upgrade -r "$APP/bridge/requirements.txt"
+  has_systemd && { install_units; systemctl --user restart "$UNIT"; }
+  say "updated to $(git -C "$APP" rev-parse --short HEAD)"
+}
+
+usage() {
+  cat <<EOF
+sent-from-my-pi: a Pi agent that you talk to by email.
+
+On the server:
+  setup                 the wizard: mailbox, allowed senders, workspace, model, service
+  login                 change the model login (subscription sign-in, API key, Claude)
+  check [--turn]        test the config, the mailbox, the model (no mail is sent)
+  start|stop|restart|status|logs
+  run                   run the bridge in the foreground (no systemd)
+  send --to A --subject S --body-file F    a new mail from the agent to an allowed person
+  inject SESSION "text" a message into a thread from this shell
+  sync                  commit and push SYNC_REPOS now (the timer does it every 15 min)
+  import [FILE|-]       unpack an export from your machine
+  update                git pull this tool, upgrade the venv, restart
+
+On your own machine:
+  export --to user@host [--secret ~/path]... [--include ~/path]... [--repo URL[=path]]...
+         [--sync-repo URL[=path]]... [--agent-env ~/file.env]... [--with-pi-auth] [--as agent] [--out file] [--dry-run]
+EOF
+}
+
+c=${1:-help}; [ $# -gt 0 ] && shift
+case "$c" in
+  setup) cmd_setup ;;
+  login) cmd_login_menu ;;
+  check) exec "$PY" -I "$APP/bridge/bridge.py" check "$@" ;;
+  run) exec "$PY" -I "$APP/bridge/bridge.py" ;;
+  send|inject|notify) exec "$PY" -I "$APP/bridge/bridge.py" "$c" "$@" ;;
+  start|stop|restart|status|logs) cmd_service "$c" "$@" ;;
+  sync) cmd_sync ;;
+  export) cmd_export "$@" ;;
+  import) cmd_import "$@" ;;
+  update) cmd_update ;;
+  help|-h|--help) usage ;;
+  *) usage; exit 1 ;;
+esac

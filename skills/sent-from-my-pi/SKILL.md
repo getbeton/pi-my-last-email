@@ -1,0 +1,31 @@
+---
+name: sent-from-my-pi
+description: Put this Pi setup on a Linux server as an email agent (sent-from-my-pi), move skills, Pi settings, keys and git repos to it, and operate it. Use when the user says "run my agent on a server", "email agent", "I want to email my Pi", "move my skills to the VPS", "set up sent-from-my-pi", "the email agent does not answer", or asks to export the Pi setup to another machine.
+---
+
+# sent-from-my-pi
+
+The package holds an installer, a mail bridge and a CLI. The full guide for an installing agent is `AGENTS.md` in the package root (the folder two levels above this file). Read it before you act.
+
+## Short path
+
+1. Ask the human for: SSH `user@host` (with sudo), the agent mailbox address and app password, the allowed sender addresses, the model (subscription or API key), and the list of key files and repos to move. Ask in one message.
+2. Install on the server:
+   `ssh user@host 'curl -fsSL https://raw.githubusercontent.com/getbeton/sent-from-my-pi/main/install.sh | sudo SFMP_NO_SETUP=1 bash'`
+3. Run the setup without a terminal as the agent user, with `SFMP_NONINTERACTIVE=1` and `SFMP_*` values (AGENTS.md, step 3). A subscription sign-in needs the human: give them `sudo -iu agent .local/bin/sent-from-my-pi login`.
+4. On this machine: `sent-from-my-pi export --to user@host --dry-run`, show the list to the human, then the same command without `--dry-run`.
+5. Verify: `check --turn`, `status`, one real mail from the human, `logs`.
+
+## Diagnose "the agent does not answer"
+
+- `sudo -iu agent .local/bin/sent-from-my-pi logs`: look for `dropped` (the reason is in the event), `poll_error` (mailbox login), `error`.
+- `dropped ... no valid DKIM signature ... over From and To`: the sender's provider does not sign To (Microsoft 365). Set `DKIM_REQUIRE_TO=0` in `~/.config/sent-from-my-pi/config.env`.
+- `sender not in ALLOWED_SENDERS`: add the address there (no restart).
+- No `request` event at all: the mail did not reach the mailbox, or it went to spam (IMAP reads only `IMAP_FOLDER`, default INBOX).
+- Model errors: `sent-from-my-pi check` shows `not_ready` for a model without a login.
+
+## Rules
+
+- Do not search the disk for keys. Move only the paths that the human names.
+- Do not put keys in a repo, a README or a log.
+- Do not send mail to anyone except the human during the setup.

@@ -1,0 +1,47 @@
+{
+  "name": "sent-from-my-pi",
+  "version": "0.1.0",
+  "private": true,
+  "description": "A full Pi agent on your own Linux server that you talk to by email: one-command install, any IMAP/SMTP mailbox or Resend, any model Pi can use, DKIM-checked senders, export of your skills and keys, git sync.",
+  "keywords": [
+    "pi-package",
+    "pi",
+    "email",
+    "agent",
+    "imap",
+    "smtp",
+    "dkim",
+    "self-hosted"
+  ],
+  "license": "MIT",
+  "author": "Beton",
+  "homepage": "https://github.com/getbeton/sent-from-my-pi#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/getbeton/sent-from-my-pi.git"
+  },
+  "bin": {
+    "sent-from-my-pi": "bin/sent-from-my-pi"
+  },
+  "files": [
+    "bin/",
+    "bridge/",
+    "skills/",
+    "install.sh",
+    "AGENTS.md",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE",
+    "!**/__pycache__"
+  ],
+  "os": [
+    "linux",
+    "darwin"
+  ],
+  "pi": {
+    "skills": [
+      "./skills"
+    ],
+    "changelogPath": ""
+  }
+}
