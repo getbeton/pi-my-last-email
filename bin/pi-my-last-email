@@ -302,9 +302,6 @@ cmd_sync() {
 note() { say "$*" >&2; [ -x "$PY" ] && "$PY" -I "$APP/bridge/bridge.py" notify "$*" >/dev/null 2>&1 || true; }
 
 # ---- export (your machine) -> import (server) ----
-realpath_of() { # absolute target of a path, empty when it does not exist (macOS has no readlink -f before 12.3)
-  node -e 'try{console.log(require("fs").realpathSync(process.argv[1]))}catch{}' "$1" 2>/dev/null \
-    || perl -MCwd -e '$p=Cwd::abs_path(shift); print "$p\n" if defined $p && -e $p' "$1" 2>/dev/null; }
 abspath() { case "$1" in /*|"~"*) printf '%s\n' "$1" ;; *) printf '%s/%s\n' "$PWD" "$1" ;; esac; }
 
 cmd_export() {
@@ -369,17 +366,37 @@ for (const p of out) if (fs.existsSync(p)) console.log(p);')"
   [ -s "$tmp/.pi-my-last-email-import/agent.env" ] && say "Agent env lines: $(grep -c = "$tmp/.pi-my-last-email-import/agent.env") (from --agent-env)"
   [ -z "$repos" ] || { say "Git repos to clone on the server:"; printf '%s\n' "$repos" | grep -v '^$' | sed 's/^/  /'; }
   cat "$tmp/items" "$tmp/secrets" | sort -u > "$tmp/all"
-  # tar -h follows symlinks: show every link inside the export with its target; stop on a target outside $HOME;
-  # leave out broken links (tar would fail on them)
-  local link tgt outside="" excl=()
-  while IFS= read -r link; do
-    tgt=$(realpath_of "$link")
-    if [ -z "$tgt" ]; then excl+=("--exclude=$link"); say "  broken symlink left out: ~/$link"; continue; fi
-    case "$tgt" in "$HOME"/*) ;; *) outside="$outside ~/$link -> $tgt;" ;; esac
-    printf '%s\n' "  ~/$link -> $tgt" >> "$tmp/links"
-  done < <(while IFS= read -r it; do [ -L "$it" ] && echo "$it"; [ -d "$it" ] && find "$it" -type l -not -path '*/.git/*' -not -path '*/node_modules/*'; done < "$tmp/all")
+  # tar -h follows symlinks. Walk the export the same way (through linked folders, any depth), list every link with
+  # its target, leave out broken links, stop on a target outside $HOME or on a path that cannot be read.
+  command -v node >/dev/null || die "export needs node (Pi needs it too)"
+  node -e '
+const fs=require("fs"),path=require("path"),H=process.env.HOME,skip=new Set([".git","node_modules","__pycache__"]),seen=new Set();
+const inside=t=>t===H||t.startsWith(H+"/");
+const ls=d=>{try{return fs.readdirSync(d)}catch(e){console.log("E\t"+d);return []}};
+function walk(p){
+  let st; try{st=fs.lstatSync(p)}catch(e){console.log("E\t"+p);return}
+  if(st.isSymbolicLink()){
+    let t; try{t=fs.realpathSync(p)}catch(e){console.log("B\t"+p);return}
+    console.log((inside(t)?"L":"O")+"\t"+p+"\t"+t); if(!inside(t)) return;
+    let ts; try{ts=fs.statSync(t)}catch(e){return}
+    if(ts.isDirectory()&&!seen.has(t)){seen.add(t);for(const n of ls(p)) if(!skip.has(n)) walk(path.join(p,n));}
+    return;
+  }
+  if(st.isDirectory()){let r=fs.realpathSync(p); if(seen.has(r))return; seen.add(r); for(const n of ls(p)) if(!skip.has(n)) walk(path.join(p,n));}
+}
+for(const p of fs.readFileSync(process.argv[1],"utf8").split("\n").filter(Boolean)) walk(p);' "$tmp/all" > "$tmp/walk"
+  local excl=() bad
+  while IFS="$(printf '\t')" read -r kind link tgt; do
+    case "$kind" in
+      B) excl+=("--exclude=$link"); say "  broken symlink left out: ~/$link" ;;
+      L) printf '%s\n' "  ~/$link -> $tgt" >> "$tmp/links" ;;
+    esac
+  done < "$tmp/walk"
   [ -s "$tmp/links" ] && { say "Symlinks (their targets go to the server):"; cat "$tmp/links"; }
-  [ -z "$outside" ] || die "symlink target outside $HOME:$outside Remove the link, or copy the target into your home and --include it."
+  bad=$(awk -F'\t' '$1=="O"{printf " ~/%s -> %s;", $2, $3}' "$tmp/walk")
+  [ -z "$bad" ] || die "symlink target outside $HOME:$bad Remove the link, or copy the target into your home and --include it."
+  bad=$(awk -F'\t' '$1=="E"{printf " ~/%s;", $2}' "$tmp/walk")
+  [ -z "$bad" ] || die "cannot read:$bad Fix the permissions or leave the path out."
   [ $dry = 1 ] && return 0
   if [ -t 0 ]; then printf 'Send this to %s? [y/N]: ' "${to:-$out}"; read -r s; case "$s" in y|Y|yes) ;; *) die "stopped" ;; esac; fi
   pack() { COPYFILE_DISABLE=1 tar -czhf - --exclude=.git --exclude=node_modules --exclude=__pycache__ --exclude=.DS_Store --exclude='._*' \

@@ -16,6 +16,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-2563eb" alt="license: MIT"></a>
+  <a href="https://github.com/getbeton/pi-my-last-email/actions/workflows/test.yml"><img src="https://github.com/getbeton/pi-my-last-email/actions/workflows/test.yml/badge.svg" alt="tests"></a>
   <a href="https://www.npmjs.com/package/pi-my-last-email"><img src="https://img.shields.io/npm/v/pi-my-last-email?color=2563eb&label=npm" alt="npm: pi-my-last-email"></a>
   <a href="https://pi.dev/packages"><img src="https://img.shields.io/badge/Pi-package-020817" alt="Pi package"></a>
   <a href="#quick-start"><img src="https://img.shields.io/badge/server-Linux-020817" alt="server: Linux"></a>
