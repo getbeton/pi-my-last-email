@@ -371,10 +371,16 @@ for (const p of out) if (fs.existsSync(p)) console.log(p);')"
   command -v node >/dev/null || die "export needs node (Pi needs it too)"
   node -e '
 const fs=require("fs"),path=require("path"),H=process.env.HOME,skip=new Set([".git","node_modules","__pycache__"]),seen=new Set();
-const inside=t=>t===H||t.startsWith(H+"/");
+const inside=t=>t.startsWith(H+"/");   // a link to $HOME itself would export the whole home
+// key stores: they go only when named with --secret
+const SENS=[".ssh",".gnupg",".aws",".kube",".docker",".claude/secrets",".config/gh",".config/pi-my-last-email",".pi/agent/auth.json",".npmrc",".netrc",".git-credentials",".local/share/keyrings"].map(x=>path.join(H,x));
+const named=new Set(fs.readFileSync(process.argv[2],"utf8").split("\n").filter(Boolean).map(x=>{try{return fs.realpathSync(x)}catch(e){return x}}));
+const sens=r=>!named.has(r)&&SENS.some(x=>r===x||r.startsWith(x+"/"));
 const ls=d=>{try{return fs.readdirSync(d)}catch(e){console.log("E\t"+d);return []}};
 function walk(p){
   let st; try{st=fs.lstatSync(p)}catch(e){console.log("E\t"+p);return}
+  let r; try{r=fs.realpathSync(p)}catch(e){r=""}
+  if(r&&sens(r)){console.log("S\t"+p+"\t"+r);return}
   if(st.isSymbolicLink()){
     let t; try{t=fs.realpathSync(p)}catch(e){console.log("B\t"+p);return}
     console.log((inside(t)?"L":"O")+"\t"+p+"\t"+t); if(!inside(t)) return;
@@ -384,7 +390,7 @@ function walk(p){
   }
   if(st.isDirectory()){let r=fs.realpathSync(p); if(seen.has(r))return; seen.add(r); for(const n of ls(p)) if(!skip.has(n)) walk(path.join(p,n));}
 }
-for(const p of fs.readFileSync(process.argv[1],"utf8").split("\n").filter(Boolean)) walk(p);' "$tmp/all" > "$tmp/walk"
+for(const p of fs.readFileSync(process.argv[1],"utf8").split("\n").filter(Boolean)) walk(p);' "$tmp/all" "$tmp/secrets" > "$tmp/walk"
   local excl=() bad
   while IFS="$(printf '\t')" read -r kind link tgt; do
     case "$kind" in
@@ -394,7 +400,9 @@ for(const p of fs.readFileSync(process.argv[1],"utf8").split("\n").filter(Boolea
   done < "$tmp/walk"
   [ -s "$tmp/links" ] && { say "Symlinks (their targets go to the server):"; cat "$tmp/links"; }
   bad=$(awk -F'\t' '$1=="O"{printf " ~/%s -> %s;", $2, $3}' "$tmp/walk")
-  [ -z "$bad" ] || die "symlink target outside $HOME:$bad Remove the link, or copy the target into your home and --include it."
+  [ -z "$bad" ] || die "symlink target outside $HOME (or $HOME itself):$bad Remove the link, or copy the target into your home and --include it."
+  bad=$(awk -F'\t' '$1=="S"{printf " ~/%s -> %s;", $2, $3}' "$tmp/walk")
+  [ -z "$bad" ] || die "the export reaches a key store:$bad Name each key file with --secret, or leave the path out."
   bad=$(awk -F'\t' '$1=="E"{printf " ~/%s;", $2}' "$tmp/walk")
   [ -z "$bad" ] || die "cannot read:$bad Fix the permissions or leave the path out."
   [ $dry = 1 ] && return 0
