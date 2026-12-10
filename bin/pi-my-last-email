@@ -373,14 +373,18 @@ for (const p of out) if (fs.existsSync(p)) console.log(p);')"
 const fs=require("fs"),path=require("path"),H=process.env.HOME,skip=new Set([".git","node_modules","__pycache__"]),seen=new Set();
 const inside=t=>t.startsWith(H+"/");   // a link to $HOME itself would export the whole home
 // key stores: they go only when named with --secret
-const SENS=[".ssh",".gnupg",".aws",".kube",".docker",".claude/secrets",".config/gh",".config/pi-my-last-email",".pi/agent/auth.json",".npmrc",".netrc",".git-credentials",".local/share/keyrings"].map(x=>path.join(H,x));
-const named=new Set(fs.readFileSync(process.argv[2],"utf8").split("\n").filter(Boolean).map(x=>{try{return fs.realpathSync(x)}catch(e){return x}}));
-const sens=r=>!named.has(r)&&SENS.some(x=>r===x||r.startsWith(x+"/"));
+const real=x=>{try{return fs.realpathSync(x)}catch(e){return path.resolve(x)}};
+const under=(r,x)=>r===x||r.startsWith(x+"/");
+// both the literal path and the resolved one count: a key store can itself be a symlink
+const SENS=[".ssh",".gnupg",".aws",".kube",".docker",".claude/secrets",".config/gh",".config/pi-my-last-email",".pi/agent/auth.json",".npmrc",".netrc",".git-credentials",".local/share/keyrings"]
+  .flatMap(x=>{const a=path.join(H,x);return [a,real(a)]});
+const named=fs.readFileSync(process.argv[2],"utf8").split("\n").filter(Boolean).flatMap(x=>[path.resolve(x),real(x)]);
+const sens=(a,r)=>!named.some(n=>under(r,n)||under(a,n))&&SENS.some(x=>under(r,x)||under(a,x));
 const ls=d=>{try{return fs.readdirSync(d)}catch(e){console.log("E\t"+d);return []}};
 function walk(p){
   let st; try{st=fs.lstatSync(p)}catch(e){console.log("E\t"+p);return}
-  let r; try{r=fs.realpathSync(p)}catch(e){r=""}
-  if(r&&sens(r)){console.log("S\t"+p+"\t"+r);return}
+  const a=path.resolve(p), r=real(p);
+  if(sens(a,r)){console.log("S\t"+p+"\t"+r);return}
   if(st.isSymbolicLink()){
     let t; try{t=fs.realpathSync(p)}catch(e){console.log("B\t"+p);return}
     console.log((inside(t)?"L":"O")+"\t"+p+"\t"+t); if(!inside(t)) return;
