@@ -135,11 +135,17 @@ def main():
         deliver(mail(STRANGER)[0])                                         # sender not allowed (valid DKIM for evil.test)
         deliver(mail(OWNER, headers={"Auto-Submitted": "auto-replied"})[0])  # auto-reply
         deliver(mail(OWNER, to="someone@else.test")[0])                    # not addressed to the agent
-        deliver(mail(OWNER, sign=("from", "subject", "date"))[0])          # DKIM does not cover To
-        ok = wait(lambda: sum(e["event"] == "dropped" for e in events()) >= 6)
+        deliver(mail(OWNER, sign=("from", "subject", "date", "message-id"))[0])   # DKIM does not cover To
+        signed_to_bob, _ = mail(OWNER, to="bob@else.test")                    # a real mail to Bob ...
+        deliver(b"To: " + AGENT.encode() + b"\r\n" + signed_to_bob)         # ... with an extra To on top
+        cc_raw, _ = mail(OWNER, to="bob@else.test", sign=("from", "to", "subject", "date", "message-id"))
+        deliver(cc_raw.replace(b"\r\nSubject:", b"\r\nCc: " + AGENT.encode() + b"\r\nSubject:", 1))  # unsigned Cc
+        deliver(mail(OWNER, sign=("from", "to", "subject"))[0])               # Date and Message-ID not signed
+        ok = wait(lambda: sum(e["event"] == "dropped" for e in events()) >= 9)
         reasons = [e["reason"] for e in events() if e["event"] == "dropped"]
-        check("6 bad mails dropped", ok, str(reasons))
-        for want in ("Message-ID seen before", "no valid DKIM", "sender not in ALLOWED_SENDERS", "auto-reply", "not addressed", "over From and To"):
+        check("9 bad mails dropped", ok, str(reasons))
+        for want in ("Message-ID seen before", "no valid DKIM", "sender not in ALLOWED_SENDERS", "auto-reply", "not addressed to the agent",
+                     "over From, Date, Message-ID and To", "more than one to header", "in a signed header"):
             check(f"drop reason: {want}", any(want in r for r in reasons), str(reasons))
         time.sleep(2)
         # dropped mail from an allowed sender -> one notice to ADMIN (none set) -> no extra mail

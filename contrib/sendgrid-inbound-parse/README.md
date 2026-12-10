@@ -18,3 +18,5 @@ FROM_ADDRESS=agent@example.com
 ```
 
 SendGrid signs mail From your authenticated domain with its own DKIM keys. When the agent holds the SendGrid key, anyone with that key can sign "from" your people. Pin the real keys of your mail provider: `DKIM_SELECTORS=example.com=selector1,selector2` (Microsoft 365) or `example.com=google` (Google Workspace).
+
+Known limit: the webhook reads the raw message as UTF-8 text. A mail with an 8-bit body in another charset (for example windows-1251 with `Content-Transfer-Encoding: 8bit`) changes in that step, its DKIM body hash fails, and the bridge drops it. Mail clients send base64 or quoted-printable in nearly all cases, so this is rare.

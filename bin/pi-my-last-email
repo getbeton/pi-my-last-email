@@ -93,18 +93,24 @@ cmd_setup() {
   say "1/5 MAILBOX OF THE AGENT. Use a new mailbox that only the agent reads (not your own)."
   ask AGENT_ADDRESS "Agent email address (for example pi@yourdomain.com)"
   ask AGENT_NAME "Display name" "Pi"
-  ask MAIL_PROVIDER "Provider: gmail, fastmail, migadu, zoho, yandex, icloud, resend or other" "gmail"
-  local p; p=$(conf_get MAIL_PROVIDER "$CONFIG")
-  if [ "$p" = resend ]; then
-    conf_set MAIL_IN resend "$CONFIG"; conf_set MAIL_OUT resend "$CONFIG"
+  ask MAIL_PROVIDER "Provider: gmail, fastmail, migadu, zoho, yandex, icloud, resend, sendgrid-inbound or other" "gmail"
+  local p min mout; p=$(conf_get MAIL_PROVIDER "$CONFIG")
+  # inbound: PMLE_MAIL_IN, else the current config, else from the provider
+  min=${PMLE_MAIL_IN:-$(conf_get MAIL_IN "$CONFIG")}
+  case "$p" in resend) min=resend ;; sendgrid-inbound) min=postgres ;; *) [ "$min" = resend ] || [ "$min" = postgres ] || min=imap ;; esac
+  conf_set MAIL_IN "$min" "$CONFIG"
+  if [ "$min" = resend ]; then
+    conf_set MAIL_OUT resend "$CONFIG"
     say "Resend: the agent domain needs Resend receiving (MX) and sending. Key: https://resend.com/api-keys (full access)."
     ask RESEND_API_KEY "Resend API key" "" secret
+  elif [ "$min" = postgres ]; then
+    say "SendGrid Inbound Parse writes each mail into a Postgres table: see contrib/sendgrid-inbound-parse/README.md."
+    ask INBOUND_DB_URL "Postgres URL of the inbound table" "" secret
+    ask INBOUND_TABLE "Table name" "inbound"
   else
-    conf_set MAIL_IN imap "$CONFIG"; conf_set MAIL_OUT smtp "$CONFIG"
     local pr; pr=$(preset "$p")
     if [ -n "$pr" ]; then
-      set -- $pr; say "Preset $p: IMAP $1:$2, SMTP $3:$4."; shift 4; say "$*"
-      pr=$(preset "$p")
+      say "Preset $p: $(echo "$pr" | cut -d' ' -f1-4). $(echo "$pr" | cut -d' ' -f5-)"
       ask IMAP_HOST "IMAP host" "$(echo "$pr" | cut -d' ' -f1)"; ask IMAP_PORT "IMAP port" "$(echo "$pr" | cut -d' ' -f2)"
       ask SMTP_HOST "SMTP host" "$(echo "$pr" | cut -d' ' -f3)"; ask SMTP_PORT "SMTP port (465 = TLS, 587 = STARTTLS)" "$(echo "$pr" | cut -d' ' -f4)"
     else
@@ -112,7 +118,10 @@ cmd_setup() {
     fi
     ask IMAP_USER "Login name" "$(conf_get AGENT_ADDRESS "$CONFIG")"
     ask IMAP_PASSWORD "Password (app password)" "" secret
-    ask MAIL_OUT "Send replies through smtp (this mailbox) or sendgrid" "smtp"
+  fi
+  if [ "$min" != resend ]; then
+    mout=$(conf_get MAIL_OUT "$CONFIG"); [ -n "$mout" ] && [ "$mout" != resend ] || mout=$([ "$min" = postgres ] && echo sendgrid || echo smtp)
+    ask MAIL_OUT "Send replies through smtp (the mailbox) or sendgrid" "$mout"
     if [ "$(conf_get MAIL_OUT "$CONFIG")" = sendgrid ]; then
       say "SendGrid: the From domain must be authenticated in SendGrid (Settings -> Sender Authentication)."
       ask SENDGRID_API_KEY "SendGrid API key (Mail Send permission)" "" secret
@@ -292,6 +301,8 @@ cmd_sync() {
 note() { say "$*" >&2; [ -x "$PY" ] && "$PY" -I "$APP/bridge/bridge.py" notify "$*" >/dev/null 2>&1 || true; }
 
 # ---- export (your machine) -> import (server) ----
+abspath() { case "$1" in /*|"~"*) printf '%s\n' "$1" ;; *) printf '%s/%s\n' "$PWD" "$1" ;; esac; }
+
 cmd_export() {
   local to="" out="" as=agent with_auth=0 dry=0 items="" secrets="" repos="" envs="" s
   while [ $# -gt 0 ]; do
@@ -311,6 +322,11 @@ $2"; shift ;;
     esac; shift
   done
   [ -n "$to$out" ] || [ $dry = 1 ] || die "use --to user@host (stream over ssh), --out file.tgz, or --dry-run"
+  # relative paths are relative to the current folder, not to $HOME
+  [ -z "$out" ] || out=$(abspath "$out")
+  secrets=$(printf '%s\n' "$secrets" | while IFS= read -r s; do [ -z "$s" ] || abspath "$s"; done)
+  items=$(printf '%s\n' "$items" | while IFS= read -r s; do [ -z "$s" ] || abspath "$s"; done)
+  envs=$(printf '%s\n' "$envs" | while IFS= read -r s; do [ -z "$s" ] || abspath "$s"; done)
   cd "$HOME"
   # Pi config: settings, models, context, extensions, prompts, skills, themes. Not sessions, not npm (Pi reinstalls packages).
   for s in .pi/agent/settings.json .pi/agent/models.json .pi/agent/AGENTS.md .pi/agent/extensions .pi/agent/prompts \
@@ -327,20 +343,22 @@ $(node -e '
 const fs=require("fs"),path=require("path"),h=process.env.HOME,base=path.join(h,".pi/agent");
 const j=JSON.parse(fs.readFileSync(path.join(base,"settings.json")));
 const out=[];
-for (const s of j.skills||[]) out.push(s.replace(/^~/,h));
+for (const s of j.skills||[]) out.push(path.resolve(base,s.replace(/^~/,h)));
 for (const p of j.packages||[]) { const s=typeof p==="string"?p:p.source; if(!/^(npm:|git:|https?:)/.test(s)) out.push(path.resolve(base,s.replace(/^~/,h))); }
 for (const p of out) if (fs.existsSync(p)) console.log(p);')"
   fi
   # one list, home-relative, unique, inside $HOME only
   tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT   # global: the trap runs after this function returns
-  printf '%s\n' "$items" | sed "s#^~/##; s#^$HOME/##" | grep -v '^$' | sort -u > "$tmp/items"
-  printf '%s\n' "$secrets" | sed "s#^~/##; s#^$HOME/##" | grep -v '^$' | sort -u > "$tmp/secrets"
+  printf '%s\n' "$items" | sed "s#^~/##; s#^$HOME/##" | { grep -v '^$' || true; } | sort -u > "$tmp/items"
+  printf '%s\n' "$secrets" | sed "s#^~/##; s#^$HOME/##" | { grep -v '^$' || true; } | sort -u > "$tmp/secrets"
   if grep -q '^/' "$tmp/items" "$tmp/secrets"; then die "only paths inside $HOME can be exported: $(grep -h '^/' "$tmp/items" "$tmp/secrets" | head -3 | tr '\n' ' ')"; fi
   while read -r s; do [ -e "$s" ] || die "secret file not found: ~/$s"; done < "$tmp/secrets"
   mkdir -p "$tmp/.pi-my-last-email-import"
   { echo "OLD_HOME=$HOME"; printf '%s\n' "$repos" | grep -v '^$' | sed 's/^/REPO /' || true; } > "$tmp/.pi-my-last-email-import/manifest"
   cp "$tmp/secrets" "$tmp/.pi-my-last-email-import/secrets"
-  for s in $envs; do s=${s/#\~/$HOME}; cat "$s" >> "$tmp/.pi-my-last-email-import/agent.env"; done
+  printf '%s\n' "$envs" | while IFS= read -r s; do
+    [ -n "$s" ] || continue; s=${s/#\~/$HOME}; cat "$s" >> "$tmp/.pi-my-last-email-import/agent.env"; printf '\n' >> "$tmp/.pi-my-last-email-import/agent.env"
+  done
   say "EXPORT from $HOME"
   say "Files and folders (symlinks resolved; .git, node_modules, __pycache__ left out):"; sed 's/^/  ~\//' "$tmp/items"
   say "Secret files (mode 600 on the server):"; [ -s "$tmp/secrets" ] && sed 's/^/  ~\//' "$tmp/secrets" || say "  (none: add --secret ~/path for each key file)"
@@ -349,7 +367,7 @@ for (const p of out) if (fs.existsSync(p)) console.log(p);')"
   [ $dry = 1 ] && return 0
   if [ -t 0 ]; then printf 'Send this to %s? [y/N]: ' "${to:-$out}"; read -r s; case "$s" in y|Y|yes) ;; *) die "stopped" ;; esac; fi
   cat "$tmp/items" "$tmp/secrets" | sort -u > "$tmp/all"
-  pack() { tar -czhf - --exclude=.git --exclude=node_modules --exclude=__pycache__ --exclude=.DS_Store \
+  pack() { COPYFILE_DISABLE=1 tar -czhf - --exclude=.git --exclude=node_modules --exclude=__pycache__ --exclude=.DS_Store --exclude='._*' \
              -C "$tmp" .pi-my-last-email-import -C "$HOME" -T "$tmp/all"; }
   if [ -n "$out" ]; then
     ( umask 077; pack > "$out" ); say "Wrote $out. Copy it to the server, then run there: pi-my-last-email import $out"
@@ -374,12 +392,12 @@ cmd_import() {
   # absolute paths of the old machine -> this home
   for f in "$HOME"/.pi/agent/*.json; do [ -f "$f" ] && [ -n "$old" ] && sed -i "s#$old#$HOME#g" "$f"; done
   if [ -f "$tmp.meta/agent.env" ]; then
-    while IFS= read -r line; do
+    while IFS= read -r line || [ -n "$line" ]; do
       line=${line#export }
       case "$line" in [A-Za-z_]*=*) conf_set "${line%%=*}" "$(printf '%s' "${line#*=}" | sed "s/^'\(.*\)'\$/\1/; s/^\"\(.*\)\"\$/\1/")" "$AGENT_ENV" ;; esac
     done < "$tmp.meta/agent.env"
   fi
-  grep '^REPO ' "$tmp.meta/manifest" | while read -r _ kind url; do
+  { grep '^REPO ' "$tmp.meta/manifest" || true; } | while read -r _ kind url; do
     path=${url#*=}; [ "$path" != "$url" ] && url=${url%%=*} || path=$(basename "$url" .git)
     path=${path/#\~/$HOME}; case "$path" in /*) ;; *) path=$HOME/$path ;; esac
     [ -d "$path/.git" ] || git clone -q "$url" "$path" || say "warning: clone of $url failed (git access?)"
@@ -388,6 +406,9 @@ cmd_import() {
     fi
   done
   rm -rf "$tmp.meta"
+  if [ -n "$(conf_get SYNC_REPOS "$CONFIG")" ] && has_systemd; then
+    install_units; systemctl --user enable --now "$UNIT-sync.timer" >/dev/null && say "Git sync timer on: $(conf_get SYNC_REPOS "$CONFIG")"
+  fi
   pi update --extensions >/dev/null 2>&1 || say "note: run 'pi update --extensions' to install the Pi packages from settings.json"
   say "Imported into $HOME."
   node -e '

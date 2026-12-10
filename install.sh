@@ -57,9 +57,9 @@ if [ "$STAGE" = root ] && [ "$(id -u)" = 0 ]; then
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -qq && apt-get install -y -qq $PKGS python3-venv >/dev/null
     apt-get install -y -qq gitleaks >/dev/null 2>&1 || true   # optional: secret scan before each git sync commit
-  elif command -v dnf >/dev/null; then dnf install -y -q git curl ca-certificates python3 rsync jq tar xz >/dev/null
+  elif command -v dnf >/dev/null; then dnf install -y -q --allowerasing git curl ca-certificates python3 rsync jq tar xz >/dev/null
   elif command -v yum >/dev/null; then yum install -y -q git curl ca-certificates python3 rsync jq tar xz >/dev/null
-  elif command -v apk >/dev/null; then apk add -q git curl ca-certificates python3 py3-pip rsync jq tar xz bash nodejs npm sudo
+  elif command -v apk >/dev/null; then apk add -q git curl ca-certificates python3 py3-pip rsync jq tar xz bash sudo; apk add -q nodejs-current npm 2>/dev/null || apk add -q nodejs npm
   elif command -v pacman >/dev/null; then pacman -Sy --noconfirm --needed git curl ca-certificates python rsync jq tar xz nodejs npm >/dev/null
   elif command -v zypper >/dev/null; then zypper -q -n install git curl ca-certificates python3 rsync jq tar xz >/dev/null
   else die "unknown package manager: install git curl python3 rsync jq by hand, then run again"
@@ -98,6 +98,7 @@ mkdir -p "$HOME/.local/bin" "$DATA"
 for f in .profile .bashrc; do grep -qs 'HOME/.local/bin' "$HOME/$f" || echo 'export PATH="$HOME/.local/bin:$PATH"' >> "$HOME/$f"; done
 
 for t in git curl python3; do command -v $t >/dev/null || die "$t is missing: run this installer as root once, or install $t"; done
+python3 -c 'import sys; sys.exit(sys.version_info < (3, 10))' || die "Python 3.10+ is required (found $(python3 -V 2>&1)). Install a newer python3 (for example python3.11 on RHEL 8 / openSUSE 15), then run again"
 node_ok || install_node_tarball "$HOME/.local"
 node_ok || die "Node.js 22.19+ is required"
 

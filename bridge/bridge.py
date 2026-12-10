@@ -180,6 +180,11 @@ def merge_new_threads(st):
 
 
 # ---- inbound ----
+def qfolder(name):
+    """imaplib before 3.14 does not quote mailbox names: "[Gmail]/All Mail" needs quotes."""
+    return '"' + name.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
 def imap_connect(c):
     """IMAP_TLS: ssl (default for port 993), starttls (default otherwise) or none (tests, local servers)."""
     port = int(c["IMAP_PORT"])
@@ -198,7 +203,7 @@ def imap_fetch(c, st):
     mailbox: old mail is not processed. Messages are marked \\Seen after they are read."""
     m = imap_connect(c)
     try:
-        folder = c["IMAP_FOLDER"]
+        folder = qfolder(c["IMAP_FOLDER"])
         typ, data = m.status(folder, "(UIDVALIDITY UIDNEXT)")
         info = dict(re.findall(rb"(UIDVALIDITY|UIDNEXT) (\d+)", data[0]))
         validity, nxt = int(info[b"UIDVALIDITY"]), int(info[b"UIDNEXT"])
@@ -223,19 +228,30 @@ def imap_fetch(c, st):
             pass
 
 
-def forget_mail(c, rid):
-    """Delete one message that held a secret (an API key or a sign-in code) from the agent mailbox (IMAP only)."""
+def forget_mail(c, rid, msgid=""):
+    """Delete one message that held a secret (an API key or a sign-in code) from the agent mailbox (IMAP only).
+    Gmail keeps a deleted message in All Mail, so there the message goes to the Trash and is deleted there."""
     if not rid.startswith("imap-"):
         return
     try:
         _, validity, uid = rid.split("-")
         m = imap_connect(c)
         try:
-            m.select(c["IMAP_FOLDER"])
-            if dict(re.findall(rb"(UIDVALIDITY) (\d+)", m.status(c["IMAP_FOLDER"], "(UIDVALIDITY)")[1][0])).get(b"UIDVALIDITY") == validity.encode():
-                m.uid("store", uid, "+FLAGS", "(\\Deleted)")
+            folder = qfolder(c["IMAP_FOLDER"])
+            m.select(folder)
+            if dict(re.findall(rb"(UIDVALIDITY) (\d+)", m.status(folder, "(UIDVALIDITY)")[1][0])).get(b"UIDVALIDITY") != validity.encode():
+                return
+            gmail = re.search(r"(^|\.)(gmail|googlemail)\.com$", c.get("IMAP_HOST", ""))
+            if gmail:
+                m.uid("copy", uid, qfolder("[Gmail]/Trash"))
+            m.uid("store", uid, "+FLAGS", "(\\Deleted)")
+            m.uid("expunge", uid) if b"UIDPLUS" in m.capabilities else m.expunge()
+            if gmail and msgid:
+                m.select(qfolder("[Gmail]/Trash"))
+                for u in (m.uid("search", None, "HEADER", "Message-ID", msgid)[1][0] or b"").split():
+                    m.uid("store", u, "+FLAGS", "(\\Deleted)")
                 m.expunge()
-                log(event="mail_deleted", id=rid)
+            log(event="mail_deleted", id=rid)
         finally:
             m.logout()
     except Exception as x:
@@ -260,8 +276,16 @@ def resend_fetch(c, st):
             continue
         if not agent_addresses(c) & {a.lower() for a in (e.get("to") or []) + (e.get("cc") or [])}:
             continue
-        url = (resend_api(c, f"emails/receiving/{e['id']}").get("raw") or {}).get("download_url")
-        raw = urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": UA}), timeout=60).read()
+        try:
+            url = (resend_api(c, f"emails/receiving/{e['id']}").get("raw") or {}).get("download_url")
+            raw = urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": UA}), timeout=60).read()
+        except Exception as x:   # one bad mail must not block the others; give up on it after 5 polls
+            n = st.setdefault("fails", {}).get(e["id"], 0) + 1
+            st["fails"][e["id"]] = n
+            log(event="fetch_error", id=e["id"], tries=n, error=f"{type(x).__name__}: {x}")
+            if n >= 5:
+                st["seen"].append(e["id"])
+            continue
         yield e["id"], raw
 
 
@@ -339,8 +363,9 @@ def send_mail(c, to, subject, text, cc=(), reply_to_msgid=None, refs=(), files=(
         return msgid
     if c["MAIL_OUT"] == "sendgrid":
         pers = {"to": [{"email": a} for a in to]}
-        if cc:
-            pers["cc"] = [{"email": a} for a in cc if a not in to]
+        ccs = list(dict.fromkeys(a for a in cc if a.lower() not in {t.lower() for t in to}))
+        if ccs:
+            pers["cc"] = [{"email": a} for a in ccs]
         body = {"personalizations": [pers], "from": {"email": c["FROM_ADDRESS"], "name": c["AGENT_NAME"]},
                 "subject": subject, "content": [{"type": "text/plain", "value": text}], "headers": headers,
                 "tracking_settings": {"click_tracking": {"enable": False, "enable_text": False},
@@ -405,7 +430,8 @@ def notify(c, text):
 
 # ---- trust check ----
 def dkim_ok(c, raw, msg, sender):
-    """True if a valid DKIM signature with d=<From domain> covers From (and To/Cc when DKIM_REQUIRE_TO=1)."""
+    """Return the signed header names (a set) of the first valid DKIM signature with d=<From domain> that covers
+    From, Date and Message-ID (and To or Cc when DKIM_REQUIRE_TO=1), and has no l= body length; else None."""
     import dkim
     from dkim.util import parse_tag_value
     dom = sender.split("@")[1]
@@ -419,7 +445,8 @@ def dkim_ok(c, raw, msg, sender):
             h = {x.strip().lower() for x in tags[b"h"].decode().split(":")}
         except Exception:
             continue
-        if d != dom or "from" not in h:
+        # l= lets a sender append unsigned text; Date and Message-ID must be signed (age and replay checks use them)
+        if d != dom or not {"from", "date", "message-id"} <= h or b"l" in tags:
             continue
         if dom in pins and sel not in pins[dom]:
             log(event="dkim_selector_rejected", sender=sender, selector=sel)
@@ -428,16 +455,19 @@ def dkim_ok(c, raw, msg, sender):
             continue
         try:
             if dkim.DKIM(raw).verify(idx=i, **({"dnsfunc": dnsfunc} if dnsfunc else {})):
-                return True
+                return h
         except Exception as x:
             log(event="dkim_error", sender=sender, error=f"{type(x).__name__}: {x}")
-    return False
+    return None
 
 
 def test_dns():
     """Tests only: PMLE_TEST_DKIM_DNS is a JSON file {"<selector>._domainkey.<domain>.": "v=DKIM1; k=rsa; p=..."}."""
     recs = json.load(open(os.environ["PMLE_TEST_DKIM_DNS"]))
     return lambda name, timeout=5: recs.get(name.decode() if isinstance(name, bytes) else name, "").encode()
+
+
+ONE_ONLY = ("from", "to", "cc", "date", "message-id", "subject", "in-reply-to", "references")
 
 
 def verify(c, raw, msg):
@@ -451,18 +481,24 @@ def verify(c, raw, msg):
         return sender, "auto-reply or bulk mail"
     if sender not in allowed(c):
         return sender, "sender not in ALLOWED_SENDERS"
-    rcpts = {a.lower() for _, a in getaddresses(msg.get_all("To", []) + msg.get_all("Cc", []))}
-    if not rcpts & agent_addresses(c):
-        return sender, "not addressed to the agent"
+    # DKIM signs only the last copy of a header: an extra unsigned To/Cc/Date on top could pass. One copy each.
+    dup = [h for h in ONE_ONLY if len(msg.get_all(h, [])) > 1]
+    if dup:
+        return sender, f"more than one {dup[0]} header"
     try:
         age = time.time() - parsedate_to_datetime(msg["Date"]).timestamp()
     except Exception:
         return sender, "no Date"
     if age > int(c["MAX_AGE_HOURS"]) * 3600:
         return sender, f"Date is {int(age // 3600)} h old"
-    if not dkim_ok(c, raw, msg, sender):
-        need = "From and To" if c["DKIM_REQUIRE_TO"] == "1" else "From"
+    signed = dkim_ok(c, raw, msg, sender)
+    if signed is None:
+        need = "From, Date, Message-ID and To" if c["DKIM_REQUIRE_TO"] == "1" else "From, Date and Message-ID"
         return sender, f"no valid DKIM signature with d={sender.split('@')[1]} over {need}"
+    # the agent address must be in a signed To or Cc (or in any To/Cc when DKIM_REQUIRE_TO=0)
+    heads = [h for h in ("To", "Cc") if c["DKIM_REQUIRE_TO"] != "1" or h.lower() in signed]
+    if not {a.lower() for _, a in getaddresses(sum((msg.get_all(h, []) for h in heads), []))} & agent_addresses(c):
+        return sender, "not addressed to the agent" + (" in a signed header" if c["DKIM_REQUIRE_TO"] == "1" else "")
     return sender, None
 
 
@@ -482,17 +518,19 @@ def body_text(msg, strip_quote):
                 break
             keep.append(line)
         t = "\n".join(keep)
-    return re.sub(r"\n{3,}", "\n\n", t.replace("\r", "")).strip()[:60000]
+    # one argv string is limited to 128 KiB on Linux: cut by encoded bytes
+    return re.sub(r"\n{3,}", "\n\n", t.replace("\r", "")).strip().encode()[:100000].decode(errors="ignore")
 
 
 def save_attachments(c, msg, sid):
     out = []
-    for part in msg.iter_attachments():
-        name = re.sub(r"[^\w.\-]+", "_", part.get_filename() or "file")[:120]
-        data = part.get_payload(decode=True) or b""
+    for i, part in enumerate(msg.iter_attachments(), 1):
+        name = re.sub(r"[^\w.\-]+", "_", part.get_filename() or ("message.eml" if part.get_content_maintype() == "message" else "file"))[:120]
+        data = part.get_payload(decode=True) if part.get_content_maintype() != "message" else part.get_content().as_bytes()
+        data = data or b""
         d = os.path.join(c["INBOX_DIR"], sid)
         os.makedirs(d, exist_ok=True)
-        path = os.path.join(d, f"{time.strftime('%Y%m%dT%H%M%S')}-{name}")
+        path = os.path.join(d, f"{time.strftime('%Y%m%dT%H%M%S')}-{i}-{name}")
         open(path, "wb").write(data)
         out.append(f"{path} ({len(data)} bytes)")
     return out
@@ -505,8 +543,16 @@ def thread_ids(msg):
 
 def reply(c, st, r, text, files=(), auto=False):
     subj = r["subject"] or "(no subject)"
-    out = send_mail(c, [r["sender"]], subj if subj.lower().startswith("re:") else f"Re: {subj}", text,
-                    reply_to_msgid=r["msgid"] or None, refs=r["refs"], files=files, auto=auto)
+    for wait in (10, 60, 300, 0):   # a mail server that is down for a few minutes must not lose a report
+        try:
+            out = send_mail(c, [r["sender"]], subj if subj.lower().startswith("re:") else f"Re: {subj}", text,
+                            reply_to_msgid=r["msgid"] or None, refs=r["refs"], files=files, auto=auto)
+            break
+        except Exception as x:
+            if not wait:
+                raise
+            log(event="send_retry", session=r["sid"], error=f"{type(x).__name__}: {x}", wait=wait)
+            time.sleep(wait)
     with lock:
         st["threads"][out] = r["sid"]
         save_state(st)
@@ -529,7 +575,8 @@ SUBSCRIPTIONS = {  # provider id -> what the person signs in with (pi auth login
     "openrouter": "OpenRouter account (sign-in link)",
 }
 API_KEY_EXAMPLES = "anthropic, openai, google (Gemini), xai, openrouter, deepseek, mistral, groq, cerebras, together, fireworks, zai, moonshotai, minimax, huggingface, vercel-ai-gateway"
-logins = {}   # sender -> Login that waits for the next mail of that sender (a code or a redirect URL)
+logins = {}    # sender -> Login that waits for the next mail of that sender in the same thread (a code or a redirect URL)
+devices = {}   # sender -> device-code Login that Pi finishes by itself (kept only so that a new /connect can stop it)
 
 
 class Login:
@@ -577,6 +624,9 @@ class Login:
             return None
 
     def close(self):
+        if getattr(self, "closed", False):   # close once: a second os.close could hit a reused fd number
+            return
+        self.closed = True
         try:
             os.killpg(self.p.pid, signal.SIGKILL)
         except OSError:
@@ -656,8 +706,8 @@ def watch_device_login(c, st, r, lg):
     if getattr(lg, "cancelled", False):   # a newer /connect of the same sender replaced this login
         return
     lg.read(2)
-    if logins.get(r["sender"]) is lg:
-        logins.pop(r["sender"], None)
+    if devices.get(r["sender"]) is lg:
+        devices.pop(r["sender"], None)
     lg.close()
     if code is None:
         reply(c, st, r, f"The sign-in link for {lg.provider} expired after 15 minutes. Send /connect {lg.provider} for a new one.", auto=True)
@@ -700,10 +750,10 @@ def command(c, st, rid, r, text):
     if not re.fullmatch(r"[a-z0-9][a-z0-9.-]{1,40}", provider):
         reply(c, st, r, "That is not a provider id. Send /connect for the list.", auto=True)
         return True
-    old = logins.pop(r["sender"], None)
-    if old:
-        old.cancelled = True
-        old.close()
+    for old in (logins.pop(r["sender"], None), devices.pop(r["sender"], None)):
+        if old:
+            old.cancelled = True
+            old.close()
     if key:
         forget_mail(c, rid)
     if provider == "claude":
@@ -720,7 +770,7 @@ def command(c, st, rid, r, text):
         out += lg.read(40)
     if key and re.search(r"API key", out, re.I):
         lg.send(key)
-        out = lg.read(60, quiet=5)
+        out = lg.read(60, quiet=5).replace(key, "[your key]")
     if lg.p.poll() is not None or (key and lg.wait(30) is not None):
         out += lg.read(2)
         lg.close()
@@ -733,7 +783,7 @@ def command(c, st, rid, r, text):
     shown = clean(out, strict=False)
     lg.sid = r["sid"]
     if re.search(r"Waiting for (authentication|authorization)", out, re.I):   # device code: Pi polls by itself
-        logins[r["sender"]] = lg
+        devices[r["sender"]] = lg
         reply(c, st, r, f"Sign in to {provider} (the link works for 15 minutes):\n\n{shown}\n\n"
               "Open the link on any device, enter the code and approve. I write to this thread when Pi gets the login.", auto=True)
         threading.Thread(target=watch_device_login, args=(c, st, r, lg), daemon=True).start()
@@ -790,7 +840,11 @@ def run_pi(c, sid, prompt, model):
         out, err = p.communicate(timeout=limit)
     except subprocess.TimeoutExpired:
         os.killpg(p.pid, signal.SIGTERM)
-        out, err = p.communicate()
+        try:
+            out, err = p.communicate(timeout=30)
+        except subprocess.TimeoutExpired:
+            os.killpg(p.pid, signal.SIGKILL)
+            out, err = p.communicate()
         err += f"\ntimeout after {c['TURN_HOURS']} h"
     text, error, tools = "", "", 0
     for line in out.splitlines():
@@ -811,8 +865,10 @@ def run_pi(c, sid, prompt, model):
     return text, error, tools
 
 
-def turn(st, rid, r, prompt):
-    """Run one Pi turn for a thread and send the report. `r` stays in st["running"] until the reply is out."""
+def turn(st, rid, r, prompt, resume=False):
+    """Run one Pi turn for a thread and send the report. `r` stays in st["running"] until the reply is out.
+    resume: a restart stopped this entry; when it already has a report, only the reply goes out again."""
+    r = dict(r) if resume else {k: v for k, v in r.items() if k not in ("report", "files")}
     sid = r["sid"]
     with lock:
         lk = thread_locks.setdefault(sid, threading.Lock())
@@ -822,25 +878,31 @@ def turn(st, rid, r, prompt):
             save_state(st)
         c = cfg()
         model = aliases(c).get(st["models"].get(sid, ""), "") or c.get("MODEL", "")
-        t0 = time.time()
-        out, error, tools = run_pi(c, sid, prompt, model)
-        other = c.get("MODEL", "") if model == c.get("FALLBACK_MODEL") else c.get("FALLBACK_MODEL", "")
-        if error and LIMIT_RE.search(error) and other and other != model:
-            log(event="fallback", session=sid, error=error, to=other)
-            out, error, t2 = run_pi(c, sid, "The last turn stopped on a usage limit. Continue the task from the email above and finish it.", other)
-            tools += t2
-        mins = round((time.time() - t0) / 60, 1)
-        attach = re.findall(r"^ATTACH:\s*(\S.*?)\s*$", out, re.M)
-        report = re.sub(r"^ATTACH:.*\n?", "", out, flags=re.M).strip()
-        if error:
-            report = (report + "\n\n" if report else "") + (f"The turn stopped with an error: {error}\n"
-                      "Reply to this email to continue in the same session.")
-        reply(c, st, r, report or "The agent finished with no text. Reply to this email to ask for the report.",
-              [p for p in attach if os.path.realpath(p).startswith((HOME + "/", "/tmp/"))])
+        error, tools, mins = "", 0, 0.0
+        if r.get("report") is None:
+            t0 = time.time()
+            out, error, tools = run_pi(c, sid, prompt, model)
+            other = c.get("MODEL", "") if model == c.get("FALLBACK_MODEL") else c.get("FALLBACK_MODEL", "")
+            if error and LIMIT_RE.search(error) and other and other != model:
+                log(event="fallback", session=sid, error=error, to=other)
+                out, error, t2 = run_pi(c, sid, "The last turn stopped on a usage limit. Continue the task from the email above and finish it.", other)
+                tools += t2
+            mins = round((time.time() - t0) / 60, 1)
+            attach = re.findall(r"^ATTACH:\s*(\S.*?)\s*$", out, re.M)
+            report = re.sub(r"^ATTACH:.*\n?", "", out, flags=re.M).strip()
+            if error:
+                report = (report + "\n\n" if report else "") + (f"The turn stopped with an error: {error}\n"
+                          "Reply to this email to continue in the same session.")
+            with lock:   # keep the report: after a restart the bridge sends it again instead of a new turn
+                r["report"] = report or "The agent finished with no text. Reply to this email to ask for the report."
+                r["files"] = [p for p in attach if os.path.realpath(p).startswith((HOME + "/", "/tmp/"))]
+                save_state(st)
+        report, files = r["report"], r.get("files", [])
+        reply(c, st, r, report, files)
         with lock:
             st["running"].pop(rid, None)
             save_state(st)
-    log(event="replied", session=sid, minutes=mins, tools=tools, error=error, chars=len(report), attachments=len(attach))
+    log(event="replied", session=sid, minutes=mins, tools=tools, error=error, chars=len(report), attachments=len(files))
     if error:
         notify(c, f"Turn error in \"{r['subject']}\" ({r['sender']}), session {sid}: {error[:500]}")
     elif c.get("NOTIFY_EACH") == "1":
@@ -855,17 +917,26 @@ def handle(rid, raw, st):
     sender, reason = verify(c, raw, msg)
     subject = str(msg.get("Subject") or "")
     refs, msgid = thread_ids(msg)
+    sig = re.sub(r"\s+", "", str(msg.get("DKIM-Signature") or ""))
+    mb = re.search(r"(?:^|;)b=([^;]{20,60})", sig)   # the signature value: a replay with a new Message-ID has the same b=
     with lock:
-        replay = bool(msgid) and msgid in st["msgids"]
-        if msgid and not replay:
-            st["msgids"].append(msgid)
+        keys = [k for k in (msgid, "b=" + mb[1] if mb else "") if k]
+        replay = any(k in st["msgids"] for k in keys)
+        if keys and not replay:
+            st["msgids"] += keys
             save_state(st)
     if replay:
         reason = "Message-ID seen before"
     if reason:
         log(event="dropped", id=rid, reason=reason, sender=sender, subject=subject)
         if sender in allowed(c) and reason != "auto-reply or bulk mail":
-            notify(c, f"Dropped mail \"{subject}\" from {sender}: {reason}")
+            with lock:   # one notice per sender per 15 min: forged mail must not use up the mail quota
+                last = st.setdefault("noticed", {})
+                due = time.time() - last.get(sender, 0) > 900
+                if due:
+                    last[sender] = time.time()
+            if due:
+                notify(c, f"Dropped mail \"{subject}\" from {sender}: {reason}")
         return f"dropped: {reason}"
     with lock:
         sid = next((st["threads"][x] for x in reversed(refs) if x in st["threads"]), None)
@@ -916,7 +987,8 @@ def injected(st):
         try:
             j = json.load(open(path))
             os.unlink(path)
-            sids = {s for s in st["threads"].values() if s.startswith(j["session"])}
+            with lock:
+                sids = {s for s in st["threads"].values() if s.startswith(j["session"])}
             if len(sids) != 1:
                 raise ValueError(f"session {j['session']!r} matches {len(sids)} threads")
             sid = sids.pop()
@@ -950,7 +1022,7 @@ def main():
 
     for rid, r in list(st["running"].items()):
         log(event="resume", session=r["sid"], subject=r["subject"])
-        guarded(turn, rid, st, rid, r, RESUME)
+        guarded(turn, rid, st, rid, r, RESUME, True)
     if st["running"]:
         notify(c, f"pi-my-last-email restarted; it continues {len(st['running'])} stopped turns: "
                + "; ".join(r["subject"] for r in st["running"].values()))
@@ -958,6 +1030,11 @@ def main():
     fails = 0
     while True:
         c = cfg()
+        for who, lg in list(logins.items()):   # a sign-in link that nobody answered
+            if time.time() - lg.t0 > 15 * 60:
+                logins.pop(who, None)
+                lg.close()
+                log(event="connect_expired", sender=who, provider=lg.provider)
         with lock:
             merge_new_threads(st)
         for rid, r, prompt in injected(st):
