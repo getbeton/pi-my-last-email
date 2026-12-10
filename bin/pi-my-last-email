@@ -379,7 +379,8 @@ const under=(r,x)=>r===x||r.startsWith(x+"/");
 const SENS=[".ssh",".gnupg",".aws",".kube",".docker",".claude/secrets",".config/gh",".config/pi-my-last-email",".pi/agent/auth.json",".npmrc",".netrc",".git-credentials",".local/share/keyrings"]
   .flatMap(x=>{const a=path.join(H,x);return [a,real(a)]});
 const named=fs.readFileSync(process.argv[2],"utf8").split("\n").filter(Boolean).flatMap(x=>[path.resolve(x),real(x)]);
-const sens=(a,r)=>!named.some(n=>under(r,n)||under(a,n))&&SENS.some(x=>under(r,x)||under(a,x));
+// allowed only when the real content is inside a named secret: a link in a named folder to another store still counts
+const sens=(a,r)=>!named.some(n=>under(r,n))&&SENS.some(x=>under(r,x)||under(a,x));
 const ls=d=>{try{return fs.readdirSync(d)}catch(e){console.log("E\t"+d);return []}};
 function walk(p){
   let st; try{st=fs.lstatSync(p)}catch(e){console.log("E\t"+p);return}
