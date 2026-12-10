@@ -1,7 +1,6 @@
 {
   "name": "pi-my-last-email",
   "version": "0.2.0",
-  "private": true,
   "description": "Your own Pi coding agent on a Linux server, and you talk to it by email. One-command install, any IMAP/SMTP mailbox, Resend or SendGrid, any model Pi supports, /connect by email, DKIM-checked senders.",
   "keywords": [
     "pi-package",
