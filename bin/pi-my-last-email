@@ -270,7 +270,8 @@ cmd_sync() {
   local repos r br out n fail=0
   repos=$(conf_get SYNC_REPOS "$CONFIG")
   [ -n "$repos" ] || { say "SYNC_REPOS is empty in $CONFIG: nothing to sync."; return 0; }
-  for r in $(echo "$repos" | tr ',' ' '); do
+  while IFS= read -r r; do   # SYNC_REPOS is a comma-separated list; a path may have spaces
+    r=$(printf '%s' "$r" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//'); [ -n "$r" ] || continue
     r=${r/#\~/$HOME}
     ( cd "$r" 2>/dev/null || { note "sync: $r does not exist"; exit 1; }
       br=$(git branch --show-current)
@@ -295,12 +296,15 @@ cmd_sync() {
       fi
       say "sync $r ($br): ok"
     ) || fail=1
-  done
+  done < <(printf '%s\n' "$repos" | tr ',' '\n')
   return $fail
 }
 note() { say "$*" >&2; [ -x "$PY" ] && "$PY" -I "$APP/bridge/bridge.py" notify "$*" >/dev/null 2>&1 || true; }
 
 # ---- export (your machine) -> import (server) ----
+realpath_of() { # absolute target of a path, empty when it does not exist (macOS has no readlink -f before 12.3)
+  node -e 'try{console.log(require("fs").realpathSync(process.argv[1]))}catch{}' "$1" 2>/dev/null \
+    || perl -MCwd -e '$p=Cwd::abs_path(shift); print "$p\n" if defined $p && -e $p' "$1" 2>/dev/null; }
 abspath() { case "$1" in /*|"~"*) printf '%s\n' "$1" ;; *) printf '%s/%s\n' "$PWD" "$1" ;; esac; }
 
 cmd_export() {
@@ -364,11 +368,22 @@ for (const p of out) if (fs.existsSync(p)) console.log(p);')"
   say "Secret files (mode 600 on the server):"; [ -s "$tmp/secrets" ] && sed 's/^/  ~\//' "$tmp/secrets" || say "  (none: add --secret ~/path for each key file)"
   [ -s "$tmp/.pi-my-last-email-import/agent.env" ] && say "Agent env lines: $(grep -c = "$tmp/.pi-my-last-email-import/agent.env") (from --agent-env)"
   [ -z "$repos" ] || { say "Git repos to clone on the server:"; printf '%s\n' "$repos" | grep -v '^$' | sed 's/^/  /'; }
+  cat "$tmp/items" "$tmp/secrets" | sort -u > "$tmp/all"
+  # tar -h follows symlinks: show every link inside the export with its target; stop on a target outside $HOME;
+  # leave out broken links (tar would fail on them)
+  local link tgt outside="" excl=()
+  while IFS= read -r link; do
+    tgt=$(realpath_of "$link")
+    if [ -z "$tgt" ]; then excl+=("--exclude=$link"); say "  broken symlink left out: ~/$link"; continue; fi
+    case "$tgt" in "$HOME"/*) ;; *) outside="$outside ~/$link -> $tgt;" ;; esac
+    printf '%s\n' "  ~/$link -> $tgt" >> "$tmp/links"
+  done < <(while IFS= read -r it; do [ -L "$it" ] && echo "$it"; [ -d "$it" ] && find "$it" -type l -not -path '*/.git/*' -not -path '*/node_modules/*'; done < "$tmp/all")
+  [ -s "$tmp/links" ] && { say "Symlinks (their targets go to the server):"; cat "$tmp/links"; }
+  [ -z "$outside" ] || die "symlink target outside $HOME:$outside Remove the link, or copy the target into your home and --include it."
   [ $dry = 1 ] && return 0
   if [ -t 0 ]; then printf 'Send this to %s? [y/N]: ' "${to:-$out}"; read -r s; case "$s" in y|Y|yes) ;; *) die "stopped" ;; esac; fi
-  cat "$tmp/items" "$tmp/secrets" | sort -u > "$tmp/all"
   pack() { COPYFILE_DISABLE=1 tar -czhf - --exclude=.git --exclude=node_modules --exclude=__pycache__ --exclude=.DS_Store --exclude='._*' \
-             -C "$tmp" .pi-my-last-email-import -C "$HOME" -T "$tmp/all"; }
+             ${excl[@]+"${excl[@]}"} -C "$tmp" .pi-my-last-email-import -C "$HOME" -T "$tmp/all"; }
   if [ -n "$out" ]; then
     ( umask 077; pack > "$out" ); say "Wrote $out. Copy it to the server, then run there: pi-my-last-email import $out"
   else
@@ -402,7 +417,7 @@ cmd_import() {
     path=${path/#\~/$HOME}; case "$path" in /*) ;; *) path=$HOME/$path ;; esac
     [ -d "$path/.git" ] || git clone -q "$url" "$path" || say "warning: clone of $url failed (git access?)"
     if [ "$kind" = --sync-repo ]; then
-      local cur; cur=$(conf_get SYNC_REPOS "$CONFIG"); case " $cur " in *" $path "*) ;; *) conf_set SYNC_REPOS "$(echo "$cur $path" | sed 's/^ //')" "$CONFIG" ;; esac
+      local cur; cur=$(conf_get SYNC_REPOS "$CONFIG"); case ",$cur," in *",$path,"*|*", $path,"*) ;; *) conf_set SYNC_REPOS "${cur:+$cur, }$path" "$CONFIG" ;; esac
     fi
   done
   rm -rf "$tmp.meta"

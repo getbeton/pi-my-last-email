@@ -126,6 +126,19 @@ def main():
         b2 = sink.msgs[3].get_body().get_content()
         check("model alias /fast used", "model test/fast" in b2, b2[:200])
         check("quote removed, alias line removed", "old text" not in b2 and "Now count them." in b2 and "/fast Now" not in b2)
+        # a reply that forwards a mail: the forwarded part is new text and stays; an Outlook quote header ends the text
+        raw_f, _ = mail(OWNER, subject="Re: Task", refs=[mid, rep["Message-ID"]],
+                        body="See the mail below.\n\n---------- Forwarded message ---------\nFrom: Carol <carol@x.test>\nDate: Mon\n\nThe numbers are 7 and 9.")
+        deliver(raw_f)
+        check("forward handled", wait(lambda: len(sink.msgs) >= 6), f"{len(sink.msgs)} mails")
+        bf_ = sink.msgs[5].get_body().get_content()
+        check("forwarded text kept in a reply", "The numbers are 7 and 9." in bf_ and "carol@x.test" in bf_, bf_[:400])
+        raw_o, _ = mail(OWNER, subject="Re: Task", refs=[mid, rep["Message-ID"]],
+                        body="Short answer.\n\nFrom: Pi <agent@agent.test>\nSent: Monday\nSubject: Re: Task\n\nold report text")
+        deliver(raw_o)
+        check("Outlook-style reply handled", wait(lambda: len(sink.msgs) >= 8), f"{len(sink.msgs)} mails")
+        bo_ = sink.msgs[7].get_body().get_content()
+        check("Outlook quote header ends the new text", "Short answer." in bo_ and "old report text" not in bo_, bo_[:400])
         n = len(sink.msgs)
         # 3. drops
         deliver(raw)                                                       # replay

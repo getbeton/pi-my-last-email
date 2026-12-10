@@ -47,7 +47,7 @@ All values:
 
 - Mailbox: `PMLE_MAIL_IN` (imap, resend, postgres), `PMLE_MAIL_OUT` (smtp, resend, sendgrid), `PMLE_SENDGRID_API_KEY`, `PMLE_FROM_ADDRESS`, `PMLE_INBOUND_DB_URL`, `PMLE_INBOUND_TABLE`, `PMLE_AGENT_ADDRESS`, `PMLE_AGENT_NAME`, `PMLE_MAIL_PROVIDER` (gmail, fastmail, migadu, zoho, yandex, icloud, resend, other), `PMLE_IMAP_HOST`, `PMLE_IMAP_PORT`, `PMLE_IMAP_USER`, `PMLE_IMAP_PASSWORD`, `PMLE_IMAP_TLS`, `PMLE_IMAP_FOLDER`, `PMLE_SMTP_HOST`, `PMLE_SMTP_PORT`, `PMLE_SMTP_USER`, `PMLE_SMTP_PASSWORD`, `PMLE_SMTP_TLS`, `PMLE_RESEND_API_KEY`, `PMLE_EXTRA_AGENT_ADDRESSES`.
 - Trust: `PMLE_ALLOWED_SENDERS`, `PMLE_ADMIN`, `PMLE_DKIM_REQUIRE_TO` (1 or 0), `PMLE_DKIM_SELECTORS`, `PMLE_MAX_AGE_HOURS`.
-- Workspace: `PMLE_WORKSPACE`, `PMLE_WORKSPACE_REPO` (git URL to clone when the folder is empty), `PMLE_SYNC_REPOS`, `PMLE_SYNC_ALLOW_MAIN`.
+- Workspace: `PMLE_WORKSPACE`, `PMLE_WORKSPACE_REPO` (git URL to clone when the folder is empty), `PMLE_SYNC_REPOS` (comma-separated), `PMLE_SYNC_ALLOW_MAIN`.
 - Model: `PMLE_LOGIN` = e (later, by mail: `/connect`; the default and the simplest), a (subscription sign-in in the terminal, needs `PMLE_PROVIDER` and the human), b (API key: `PMLE_KEY_VAR`, `PMLE_KEY_VALUE`), c (Claude subscription through Claude Code; needs the human), d (skip: Pi already has a login). Then `PMLE_MODEL`, `PMLE_FALLBACK_MODEL`, `PMLE_MODEL_ALIASES`.
 - Other: `PMLE_PEOPLE` (names for the prompt: `Ann=ann@example.com`), `PMLE_NOTIFY_EACH`, `PMLE_SESSIONS_DIR`, `PMLE_INBOX_DIR`, `PMLE_TELEGRAM_BOT_TOKEN`, `PMLE_TELEGRAM_CHAT_ID`, `PMLE_SIGNATURE`, `PMLE_POLL`, `PMLE_WORKERS`, `PMLE_TURN_HOURS`, `PMLE_EXTRA_PATH`.
 

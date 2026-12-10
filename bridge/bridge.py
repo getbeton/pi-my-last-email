@@ -152,15 +152,20 @@ def log(**rec):
 def load_state():
     st = json.load(open(STATE)) if os.path.exists(STATE) else {}
     st.setdefault("since", time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime()))
-    for k, v in {"seen": [], "msgids": [], "threads": {}, "running": {}, "last": {}, "models": {}}.items():
+    for k, v in {"seen": [], "msgids": [], "threads": {}, "running": {}, "last": {}, "models": {}, "replay": {}}.items():
         st.setdefault(k, v)
+    for k in st.pop("msgids"):   # older state: a list; now Message-ID / signature -> time first seen
+        st["replay"].setdefault(k, time.time())
     return st
 
 
 def save_state(st):
     with lock:
         os.makedirs(STATE_DIR, exist_ok=True)
-        st["seen"], st["msgids"] = st["seen"][-2000:], st["msgids"][-5000:]
+        st["seen"] = st["seen"][-2000:]
+        # keep replay keys while the mail is fresh enough to pass the age check (+1 day); no count limit
+        keep = time.time() - (int(read_env(CONFIG).get("MAX_AGE_HOURS") or 72) + 24) * 3600
+        st["replay"] = {k: t for k, t in st.get("replay", {}).items() if t > keep}
         tmp = STATE + ".tmp"
         with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
             json.dump(st, f)
@@ -503,7 +508,8 @@ def verify(c, raw, msg):
 
 
 # ---- message parts ----
-QUOTE_RE = re.compile(r"^(On .+ wrote:|.+ (пишет|написал[аи]?):|Le .+ a écrit ?:|Am .+ schrieb .+:|-{2,} ?Original Message|_{10,}|From: .+)")
+QUOTE_RE = re.compile(r"^(On .+ wrote:|.+ (пишет|написал[аи]?):|Le .+ a écrit ?:|Am .+ schrieb .+:|-{2,} ?Original Message|_{10,})")
+FORWARD_RE = re.compile(r"^(-+ ?Forwarded message ?-+|Begin forwarded message:|-+ ?Пересылаемое сообщение ?-+)", re.I)
 
 
 def body_text(msg, strip_quote):
@@ -511,10 +517,17 @@ def body_text(msg, strip_quote):
     t = part.get_content() if part else ""
     if part is not None and part.get_content_type() == "text/html":
         t = html.unescape(re.sub(r"<[^>]+>", " ", re.sub(r"(?is)<(style|script).*?</\1>", "", t)))
-    if strip_quote:  # the session holds the earlier mail; drop the quote (keep forwarded mail: it is new)
-        keep = []
-        for line in t.splitlines():
-            if line.startswith(">") or QUOTE_RE.match(line.strip()):
+    subj = str(msg.get("Subject") or "").strip().lower()
+    if strip_quote and not subj.startswith(("fw:", "fwd:")):  # the session holds the earlier mail; drop the quote
+        lines, keep = t.splitlines(), []
+        for i, line in enumerate(lines):
+            s_ = line.strip()
+            nxt = lines[i + 1].strip() if i + 1 < len(lines) else ""
+            if FORWARD_RE.match(s_):   # forwarded mail is new text: keep it and the rest
+                keep += lines[i:]
+                break
+            # Outlook quote header: "From: ..." then "Sent: ..." / "Date: ..." (a "From:" line alone stays)
+            if line.startswith(">") or QUOTE_RE.match(s_) or (s_.startswith("From: ") and re.match(r"^(Sent|Date): ", nxt)):
                 break
             keep.append(line)
         t = "\n".join(keep)
@@ -710,8 +723,9 @@ def watch_device_login(c, st, r, lg):
     if getattr(lg, "cancelled", False):   # a newer /connect of the same sender replaced this login
         return
     lg.read(2)
-    if devices.get(r["sender"]) is lg:
-        devices.pop(r["sender"], None)
+    with lock:
+        if devices.get(r["sender"]) is lg:
+            devices.pop(r["sender"], None)
     lg.close()
     if code is None:
         reply(c, st, r, f"The sign-in link for {lg.provider} expired after 15 minutes. Send /connect {lg.provider} for a new one.", auto=True)
@@ -754,12 +768,14 @@ def command(c, st, rid, r, text):
     if not re.fullmatch(r"[a-z0-9][a-z0-9.-]{1,40}", provider):
         reply(c, st, r, "That is not a provider id. Send /connect for the list.", auto=True)
         return True
-    for old in (logins.pop(r["sender"], None), devices.pop(r["sender"], None)):
+    with lock:
+        olds = (logins.pop(r["sender"], None), devices.pop(r["sender"], None))
+    for old in olds:
         if old:
             old.cancelled = True
             old.close()
     if key:
-        forget_mail(c, rid)
+        forget_mail(c, rid, r["msgid"])
     if provider == "claude":
         try:
             setup_claude_code(c)
@@ -787,12 +803,14 @@ def command(c, st, rid, r, text):
     shown = clean(out, strict=False)
     lg.sid = r["sid"]
     if re.search(r"Waiting for (authentication|authorization)", out, re.I):   # device code: Pi polls by itself
-        devices[r["sender"]] = lg
+        with lock:
+            devices[r["sender"]] = lg
         reply(c, st, r, f"Sign in to {provider} (the link works for 15 minutes):\n\n{shown}\n\n"
               "Open the link on any device, enter the code and approve. I write to this thread when Pi gets the login.", auto=True)
         threading.Thread(target=watch_device_login, args=(c, st, r, lg), daemon=True).start()
     elif re.search(r"paste|enter .*(code|key)|redirect URL", out, re.I):
-        logins[r["sender"]] = lg
+        with lock:
+            logins[r["sender"]] = lg
         what = "the API key" if re.search(r"API key", out, re.I) else "the code or the full address from the browser's address bar"
         reply(c, st, r, f"Sign in to {provider} (the link works for 15 minutes):\n\n{shown}\n\n"
               f"Open the link in any browser and approve. Then reply to this mail with {what} alone on the first line. "
@@ -806,13 +824,14 @@ def command(c, st, rid, r, text):
 
 def login_answer(c, st, rid, r, text):
     """The next mail of a sender with a waiting login: its first line goes into Pi's prompt."""
-    lg = logins.get(r["sender"])
     first = next((l.strip() for l in text.splitlines() if l.strip()), "")
-    if not lg or getattr(lg, "sid", None) != r["sid"] or lg.p.poll() is not None or not first or first.startswith("/") \
-            or time.time() - lg.t0 > 15 * 60:
-        return False
-    logins.pop(r["sender"], None)
-    forget_mail(c, rid)
+    with lock:   # two mails of one sender in one poll: only one of them may take the waiting login
+        lg = logins.get(r["sender"])
+        if not lg or getattr(lg, "sid", None) != r["sid"] or lg.p.poll() is not None or not first or first.startswith("/") \
+                or time.time() - lg.t0 > 15 * 60:
+            return False
+        logins.pop(r["sender"], None)
+    forget_mail(c, rid, r["msgid"])
     lg.send(first)
     out = lg.read(60, quiet=5).replace(first, "[your reply]")
     code = lg.wait(60)
@@ -923,14 +942,14 @@ def handle(rid, raw, st):
     refs, msgid = thread_ids(msg)
     sig = re.sub(r"\s+", "", str(msg.get("DKIM-Signature") or ""))
     mb = re.search(r"(?:^|;)b=([^;]{20,60})", sig)   # the signature value: a replay with a new Message-ID has the same b=
-    with lock:
-        keys = [k for k in (msgid, "b=" + mb[1] if mb else "") if k]
-        replay = any(k in st["msgids"] for k in keys)
-        if keys and not replay:
-            st["msgids"] += keys
-            save_state(st)
-    if replay:
-        reason = "Message-ID seen before"
+    if not reason:   # record only mail that passed the trust check: junk must not push real keys out
+        with lock:
+            keys = [k for k in (msgid, "b=" + mb[1] if mb else "") if k]
+            if any(k in st["replay"] for k in keys):
+                reason = "Message-ID seen before"
+            else:
+                st["replay"].update({k: time.time() for k in keys})
+                save_state(st)
     if reason:
         log(event="dropped", id=rid, reason=reason, sender=sender, subject=subject)
         if sender in allowed(c) and reason != "auto-reply or bulk mail":
@@ -1034,11 +1053,11 @@ def main():
     fails = 0
     while True:
         c = cfg()
-        for who, lg in list(logins.items()):   # a sign-in link that nobody answered
-            if time.time() - lg.t0 > 15 * 60:
-                logins.pop(who, None)
-                lg.close()
-                log(event="connect_expired", sender=who, provider=lg.provider)
+        with lock:   # a sign-in link that nobody answered
+            expired = [(w, logins.pop(w)) for w, lg in list(logins.items()) if time.time() - lg.t0 > 15 * 60]
+        for who, lg in expired:
+            lg.close()
+            log(event="connect_expired", sender=who, provider=lg.provider)
         with lock:
             merge_new_threads(st)
         for rid, r, prompt in injected(st):

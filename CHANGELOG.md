@@ -9,7 +9,9 @@
 - `!command` config values (keys stay in a vault), `PEOPLE`, `NOTIFY_EACH`, `SESSIONS_DIR`, `INBOX_DIR`; the fallback goes back to `MODEL` when a thread already runs on `FALLBACK_MODEL`.
 - Setup: "e) later, by mail" is the default model step; SendGrid questions.
 - README in the getbeton format (header, Ask AI row, badges), SECURITY.md, license holder PGS Scheben, Inc.
-- Tests: e2e 34 checks (with real `pi auth login` flows), units 21 checks (SendGrid, Resend, Postgres).
+- Review fixes (a Pi review and Cursor Bugbot): one copy of each key header, agent address only from a signed To/Cc, Date and Message-ID must be signed, no `l=`; replay keys only for mail that passed, kept by age (no count limit); Gmail key mails deleted from Trash too; logins under a lock; forwarded text stays in a reply; send retries and kept reports; `SYNC_REPOS` comma-separated; export lists symlinks and stops on a target outside home.
+- New header image (assets/header.html -> header.png, social.png).
+- Tests: e2e 40 checks (with real `pi auth login` flows), units 21 checks (SendGrid, Resend, Postgres).
 
 ## [0.1.0] - 2026-12-10
 

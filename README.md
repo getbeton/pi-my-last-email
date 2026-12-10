@@ -151,7 +151,7 @@ npx pi-my-last-email export --to ubuntu@server \
   --repo git@github.com:me/scripts.git
 ```
 
-- Goes by default: `~/.pi/agent/{settings.json, models.json, AGENTS.md, extensions, prompts, skills, themes, mcp.json}`, `~/.agents/skills`, `~/.claude/skills`, and every skill folder and local package that `settings.json` names. Symlinks are resolved. `.git`, `node_modules` and `__pycache__` stay out.
+- Goes by default: `~/.pi/agent/{settings.json, models.json, AGENTS.md, extensions, prompts, skills, themes, mcp.json}`, `~/.agents/skills`, `~/.claude/skills`, and every skill folder and local package that `settings.json` names. Symlinks are resolved: the export lists each link with its target, leaves out broken links, and stops when a target is outside your home. `.git`, `node_modules` and `__pycache__` stay out.
 - Goes only when you name it: `--secret PATH` (each key file; mode 600 on the server), `--include PATH` (any other path in your home), `--agent-env FILE` (KEY=value lines for the agent shell), `--repo URL[=PATH]` (cloned), `--sync-repo URL[=PATH]` (cloned and synced), `--with-pi-auth` (your Pi `auth.json`).
 - The export streams over SSH into `sudo -iu agent pi-my-last-email import -`. Nothing is written to disk on the way. `--as NAME` for another user, `--out file.tgz` for a file.
 - The import changes your machine's absolute paths in Pi's JSON files to the server's home, installs the Pi packages from `settings.json`, and lists the paths that still do not exist.
@@ -161,7 +161,7 @@ npx pi-my-last-email export --to ubuntu@server \
 
 ## Git sync
 
-`SYNC_REPOS` is a list of repo folders. Every 15 minutes (systemd timer) `pi-my-last-email sync`:
+`SYNC_REPOS` is a comma-separated list of repo folders. Every 15 minutes (systemd timer) `pi-my-last-email sync`:
 
 1. Stages all changes. When `gitleaks` is installed, scans them; a finding stops the commit and sends a notice.
 2. Commits as `pi-my-last-email <agent address>`.
@@ -232,7 +232,7 @@ No systemd (containers, WSL): `nohup pi-my-last-email run >> ~/.local/state/pi-m
 | `PI`, `EXTRA_PATH` | `pi` on PATH | |
 | `POLL`, `WORKERS`, `TURN_HOURS` | 30, 2, 4 | Seconds between polls; threads at a time; hours per turn |
 | `SIGNATURE` | `-- \nSent from my Pi` | Empty = no signature |
-| `SYNC_REPOS`, `SYNC_ALLOW_MAIN` | | Git sync |
+| `SYNC_REPOS`, `SYNC_ALLOW_MAIN` | | Git sync: comma-separated repo folders |
 
 </details>
 
@@ -258,7 +258,7 @@ Wherever your provider runs it. The server runs only Pi, the bridge and the tool
 
 ```bash
 python3 -m venv /tmp/v && /tmp/v/bin/pip install -r bridge/requirements.txt pymap aiosmtpd
-/tmp/v/bin/python tests/e2e.py      # local IMAP + SMTP + DKIM; real `pi auth login` for /connect: 34 checks
+/tmp/v/bin/python tests/e2e.py      # local IMAP + SMTP + DKIM; real `pi auth login` for /connect: 40 checks
 /tmp/v/bin/python tests/units.py    # SendGrid, Resend, config; Postgres inbound with PMLE_TEST_PG_URL: 21 checks
 ```
 
