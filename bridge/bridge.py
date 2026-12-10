@@ -652,9 +652,13 @@ def provider_ready(c, provider):
 
 
 def model_ready(c, model):
-    what = ["--provider", "anthropic"] if model.startswith("claude-bridge/") else ["--model", model]
-    r = subprocess.run([pi_bin(c), "auth", "check", *what], env=pi_env(c), capture_output=True, text=True, timeout=120)
-    return r.returncode == 0, (r.stdout or r.stderr).strip().splitlines()[-1:] or [""]
+    """A model is ready when `pi --list-models` lists it (Pi lists only models with a login; this also covers
+    providers from extensions, which `pi auth check --model` cannot resolve). claude-bridge also needs Pi's
+    Anthropic login, which it uses to start Claude Code."""
+    if model.startswith("claude-bridge/") and not provider_ready(c, "anthropic"):
+        return False, ["no Anthropic login (send /connect claude)"]
+    ok = model in ready_models(c, model.split("/")[0])
+    return ok, ["ready" if ok else "not listed by pi --list-models: no login, or no such model"]
 
 
 def ready_models(c, search=""):

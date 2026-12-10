@@ -173,7 +173,7 @@ The repo must be on a branch other than `main` or `master` (for example `agent`)
 
 The agent has a shell. Treat the server as the agent's machine, not yours.
 
-- A mail runs the agent only when all are true: one From address in `ALLOWED_SENDERS`; a valid DKIM signature with `d=` the From domain that covers From (and To/Cc, unless `DKIM_REQUIRE_TO=0`); an agent address in To or Cc; Date not older than 72 h; a Message-ID not seen before; not an auto-reply. The bridge checks DKIM itself on the raw message with dkimpy. It does not trust a header that a mail server added.
+- A mail runs the agent only when all are true: one From address in `ALLOWED_SENDERS`; one copy of each of From, To, Cc, Date, Message-ID and Subject; a valid DKIM signature with `d=` the From domain, without `l=`, that covers From, Date and Message-ID (and To or Cc, unless `DKIM_REQUIRE_TO=0`); an agent address in a signed To or Cc; Date not older than 72 h; a Message-ID and a signature not seen before; not an auto-reply. The bridge checks DKIM itself on the raw message with dkimpy. It does not trust a header that a mail server added. Gmail, Google Workspace, Microsoft 365 and Fastmail sign these headers.
 - `DKIM_SELECTORS="example.com=selector1,selector2"` accepts only these keys for a domain. Use it when a sending service (SendGrid, Mailchimp) can also sign for your domain and the agent holds that service's key.
 - Mail that fails the check gets no reply. When the sender is allowed, you get a notice with the reason.
 - The server needs no open port. The bridge polls the mailbox.
