@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """End-to-end test of the bridge with a local IMAP server (pymap), a local SMTP server (aiosmtpd) and real DKIM
-signatures (a test key; DNS answers come from a file). Pi is faked (SFMP_FAKE_PI=1): no model is called.
+signatures (a test key; DNS answers come from a file). Pi is faked (PMLE_FAKE_PI=1): no model is called.
 
     python -m venv /tmp/v && /tmp/v/bin/pip install -r bridge/requirements.txt pymap aiosmtpd
     /tmp/v/bin/python tests/e2e.py
@@ -9,7 +9,7 @@ Cases: a signed mail from an allowed sender -> "Accepted" + report in the thread
 session; replay of the same Message-ID, a changed body, an unknown sender, an auto-reply, a mail to another address,
 a signature that does not cover To -> dropped; first line "/fast" -> model alias.
 """
-import base64, email, email.policy, imaplib, json, os, shutil, socket, subprocess, sys, tempfile, time
+import base64, re, email, email.policy, imaplib, json, os, shutil, socket, subprocess, sys, tempfile, time
 from email.message import EmailMessage
 from email.utils import formatdate, make_msgid
 
@@ -35,7 +35,7 @@ class Sink:
 
 
 def main():
-    tmp = tempfile.mkdtemp(prefix="sfmp-e2e-")
+    tmp = tempfile.mkdtemp(prefix="pmle-e2e-")
     priv = subprocess.run(["openssl", "genrsa", "2048"], capture_output=True, check=True).stdout
     pub = base64.b64encode(subprocess.run(["openssl", "rsa", "-pubout", "-outform", "DER"], input=priv, capture_output=True,
                                           check=True).stdout).decode()
@@ -60,8 +60,8 @@ def main():
         "SMTP_HOST=127.0.0.1", f"SMTP_PORT={smtp_port}", "SMTP_TLS=none",
         f"ALLOWED_SENDERS={OWNER}, boss@owner.test", "POLL=1", "MODEL=test/default", "MODEL_ALIASES=fast=test/fast",
         f"WORKSPACE={tmp}/ws", ""]))
-    env = {**os.environ, "SFMP_CONFIG_DIR": conf, "SFMP_DATA_DIR": f"{tmp}/data", "SFMP_STATE_DIR": f"{tmp}/state",
-           "SFMP_FAKE_PI": "1", "SFMP_TEST_DKIM_DNS": dns_file}
+    env = {**os.environ, "PMLE_CONFIG_DIR": conf, "PMLE_DATA_DIR": f"{tmp}/data", "PMLE_STATE_DIR": f"{tmp}/state",
+           "PMLE_FAKE_PI": "1", "PMLE_TEST_DKIM_DNS": dns_file, "PI_CODING_AGENT_DIR": f"{tmp}/pi-agent"}
     log = open(os.path.join(tmp, "bridge.log"), "w")
     bridge = subprocess.Popen([sys.executable, os.path.join(ROOT, "bridge/bridge.py")], env=env, stdout=log, stderr=subprocess.STDOUT)
 
@@ -158,6 +158,56 @@ def main():
         check("reply to an agent mail runs", wait(lambda: len(sink.msgs) >= n + 3))
         b3 = sink.msgs[-1].get_body().get_content()
         check("first reply keeps the quote (context)", "Hello from the agent." in b3, b3[:300])
+        # 5. commands: no model, /connect list, API key, link + code, device code, /models, /model
+        if shutil.which("pi"):
+            cf = os.path.join(conf, "config.env")
+            text_cf = open(cf).read().replace("MODEL=test/default\n", "")
+            open(cf, "w").write(text_cf)
+
+            def ask(body, refs=None, subject="Setup"):
+                k = len(sink.msgs)
+                raw, mid = mail(OWNER, subject=subject, body=body, refs=refs)
+                deliver(raw)
+                ok = wait(lambda: len(sink.msgs) > k, 90)
+                if ok and os.environ.get("PMLE_E2E_SHOW"):
+                    print(f"----- {body[:40]!r} ->\n{sink.msgs[-1].get_body().get_content()}\n-----")
+                return (sink.msgs[-1].get_body().get_content() if ok else ""), mid, (sink.msgs[-1]["Message-ID"] if ok else None)
+
+            b, _, _ = ask("Please do a task.")
+            check("no model -> /connect hint", "no model yet" in b and "/connect" in b, b[:200])
+            b, _, _ = ask("/connect")
+            check("/connect lists providers", "/connect openai-codex" in b and "/connect claude" in b, b[:300])
+            key_body = "/connect deepseek sk-test0000000000000000000000"
+            b, mid, _ = ask(key_body)
+            check("/connect with an API key", "Connected: deepseek" in b and "deepseek/" in b, b[:400])
+            im = imaplib.IMAP4("127.0.0.1", imap_port); im.login(AGENT, "pw"); im.select("INBOX")
+            left = im.search(None, "HEADER", "Message-ID", mid)[1][0]
+            im.logout()
+            check("mail with the key deleted from the mailbox", left == b"", str(left))
+            check("key not in the log", "sk-test0000" not in open(os.path.join(tmp, "bridge.log")).read())
+            b, _, rid = ask("/connect anthropic")
+            url = re.search(r"https://claude\.ai/oauth/authorize\?\S+", b)
+            check("/connect anthropic mails the whole sign-in link", bool(url) and "state=" in url.group() and "code_challenge=" in url.group(), b[:500])
+            b, _, _ = ask("wrongcode#wrongstate", refs=[rid], subject="Re: Setup")
+            check("a wrong code is refused", "did not work" in b, b[:400])
+            b, _, _ = ask("/connect xai")
+            check("/connect xai mails a device code", "accounts.x.ai" in b and "code" in b.lower(), b[:400])
+            b, _, _ = ask("/connect openai-codex")
+            check("a new /connect replaces the old one", "auth.openai.com" in b, b[:400])
+            time.sleep(3)
+            b, _, _ = ask("/models")
+            mods = re.findall(r"^deepseek/\S+", b, re.M)
+            check("/models lists the connected provider", bool(mods), b[:300])
+            if mods:
+                b, _, _ = ask(f"/model {mods[0]}")
+                check("/model sets the default", f"Default model is now {mods[0]}" in b and f"MODEL={mods[0]}" in open(cf).read(), b[:200])
+            b, _, _ = ask("/model nosuch/model")
+            check("/model refuses a model without a login", "is not ready" in b, b[:200])
+            n2 = len(sink.msgs)
+            time.sleep(3)
+            check("no stray mail from the replaced xai login", len(sink.msgs) == n2, f"{len(sink.msgs) - n2} extra")
+        else:
+            print("SKIP commands: no pi on PATH")
     finally:
         bridge.terminate(); bridge.wait(10)
         imapd.terminate(); smtpd.stop()

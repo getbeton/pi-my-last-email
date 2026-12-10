@@ -1,22 +1,22 @@
 #!/usr/bin/env bash
-# sent-from-my-pi installer for a Linux server (x86_64 or arm64; Debian/Ubuntu, Fedora/RHEL, Alpine, Arch, openSUSE).
+# pi-my-last-email installer for a Linux server (x86_64 or arm64; Debian/Ubuntu, Fedora/RHEL, Alpine, Arch, openSUSE).
 #
-#   curl -fsSL https://raw.githubusercontent.com/getbeton/sent-from-my-pi/main/install.sh | sudo bash
-#   curl -fsSL https://raw.githubusercontent.com/getbeton/sent-from-my-pi/main/install.sh | bash      # no root
+#   curl -fsSL https://raw.githubusercontent.com/getbeton/pi-my-last-email/main/install.sh | sudo bash
+#   curl -fsSL https://raw.githubusercontent.com/getbeton/pi-my-last-email/main/install.sh | bash      # no root
 #
 # As root: system packages, Node.js, a login-less user "agent" (no sudo) with systemd linger, swap on small hosts;
 #          then the user part as that user.
 # As a user: Node.js (into ~/.local when missing), Pi, a Python venv with dkimpy, this tool in
-#          ~/.local/share/sent-from-my-pi/app, the CLI in ~/.local/bin; then the setup wizard when a terminal is there.
-# Options (or env): --user NAME (SFMP_USER, default agent), --ref REF (SFMP_REF, default main),
-#          --repo URL (SFMP_REPO), --no-setup (SFMP_NO_SETUP=1), --pi-version V (SFMP_PI_VERSION, default latest).
+#          ~/.local/share/pi-my-last-email/app, the CLI in ~/.local/bin; then the setup wizard when a terminal is there.
+# Options (or env): --user NAME (PMLE_USER, default agent), --ref REF (PMLE_REF, default main),
+#          --repo URL (PMLE_REPO), --no-setup (PMLE_NO_SETUP=1), --pi-version V (PMLE_PI_VERSION, default latest).
 # Idempotent: run it again to repair or update.
 set -euo pipefail
-REPO=${SFMP_REPO:-https://github.com/getbeton/sent-from-my-pi.git}
-REF=${SFMP_REF:-main}
-AGENT_USER=${SFMP_USER:-agent}
-NO_SETUP=${SFMP_NO_SETUP:-}
-PI_VERSION=${SFMP_PI_VERSION:-latest}
+REPO=${PMLE_REPO:-https://github.com/getbeton/pi-my-last-email.git}
+REF=${PMLE_REF:-main}
+AGENT_USER=${PMLE_USER:-agent}
+NO_SETUP=${PMLE_NO_SETUP:-}
+PI_VERSION=${PMLE_PI_VERSION:-latest}
 NODE_MAJOR=24
 STAGE=root
 while [ $# -gt 0 ]; do
@@ -28,7 +28,7 @@ while [ $# -gt 0 ]; do
 done
 say() { printf '\033[1m==>\033[0m %s\n' "$*"; }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
-[ "$(uname -s)" = Linux ] || die "this installer is for a Linux server. On your own machine use 'sent-from-my-pi export' (README)."
+[ "$(uname -s)" = Linux ] || die "this installer is for a Linux server. On your own machine use 'pi-my-last-email export' (README)."
 
 node_ok() { command -v node >/dev/null && node -e 'const [a,b]=process.versions.node.split(".").map(Number);process.exit(a>22||(a===22&&b>=19)?0:1)'; }
 
@@ -71,7 +71,7 @@ if [ "$STAGE" = root ] && [ "$(id -u)" = 0 ]; then
     say "User $AGENT_USER (no sudo, no password: reach it with 'sudo -iu $AGENT_USER')"
     useradd --create-home --shell /bin/bash "$AGENT_USER" 2>/dev/null || adduser -D -s /bin/bash "$AGENT_USER"
   fi
-  command -v loginctl >/dev/null && loginctl enable-linger "$AGENT_USER" || say "no loginctl: the service will need 'sent-from-my-pi run' (no systemd)"
+  command -v loginctl >/dev/null && loginctl enable-linger "$AGENT_USER" || say "no loginctl: the service will need 'pi-my-last-email run' (no systemd)"
   # Small hosts: Claude Code and npm builds need memory. 4 GB swap when RAM < 3 GB and no swap.
   if [ "$(awk '/MemTotal/{print int($2/1024)}' /proc/meminfo)" -lt 3000 ] && [ -z "$(swapon --show 2>/dev/null)" ] && [ ! -e /swapfile ]; then
     say "Swap 4 GB (/swapfile)"
@@ -81,18 +81,18 @@ if [ "$STAGE" = root ] && [ "$(id -u)" = 0 ]; then
   H=$(getent passwd "$AGENT_USER" | cut -d: -f6)
   SRC=$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || true)
   if [ -n "$SRC" ] && [ -f "$SRC/bridge/bridge.py" ]; then   # run from a checkout: install that checkout
-    su - "$AGENT_USER" -c "mkdir -p ~/.local/share/sent-from-my-pi"
-    [ -f "$H/.local/share/sent-from-my-pi/app/bridge/bridge.py" ] || { cp -a "$SRC" "$H/.local/share/sent-from-my-pi/app"; chown -R "$AGENT_USER:" "$H/.local/share/sent-from-my-pi"; }
+    su - "$AGENT_USER" -c "mkdir -p ~/.local/share/pi-my-last-email"
+    [ -f "$H/.local/share/pi-my-last-email/app/bridge/bridge.py" ] || { cp -a "$SRC" "$H/.local/share/pi-my-last-email/app"; chown -R "$AGENT_USER:" "$H/.local/share/pi-my-last-email"; }
   fi
   ARGS="--stage user --ref '$REF' --repo '$REPO' --pi-version '$PI_VERSION'"; [ -n "$NO_SETUP" ] && ARGS="$ARGS --no-setup"
-  su - "$AGENT_USER" -c "[ -f ~/.local/share/sent-from-my-pi/app/bridge/bridge.py ] || git clone -q --branch '$REF' '$REPO' ~/.local/share/sent-from-my-pi/app"
-  exec su - "$AGENT_USER" -c "bash ~/.local/share/sent-from-my-pi/app/install.sh $ARGS"
+  su - "$AGENT_USER" -c "[ -f ~/.local/share/pi-my-last-email/app/bridge/bridge.py ] || git clone -q --branch '$REF' '$REPO' ~/.local/share/pi-my-last-email/app"
+  exec su - "$AGENT_USER" -c "bash ~/.local/share/pi-my-last-email/app/install.sh $ARGS"
 fi
 
 # ---------------- user part ----------------
 [ "$(id -u)" != 0 ] || die "do not run the user part as root"
-APP=$HOME/.local/share/sent-from-my-pi/app
-DATA=$HOME/.local/share/sent-from-my-pi
+APP=$HOME/.local/share/pi-my-last-email/app
+DATA=$HOME/.local/share/pi-my-last-email
 export PATH="$HOME/.local/bin:$PATH"
 mkdir -p "$HOME/.local/bin" "$DATA"
 for f in .profile .bashrc; do grep -qs 'HOME/.local/bin' "$HOME/$f" || echo 'export PATH="$HOME/.local/bin:$PATH"' >> "$HOME/$f"; done
@@ -125,10 +125,10 @@ if ! "$DATA/venv/bin/python" -m pip --version >/dev/null 2>&1; then
 fi
 "$DATA/venv/bin/python" -m pip install -q --upgrade -r "$APP/bridge/requirements.txt"
 
-ln -sf "$APP/bin/sent-from-my-pi" "$HOME/.local/bin/sent-from-my-pi"
+ln -sf "$APP/bin/pi-my-last-email" "$HOME/.local/bin/pi-my-last-email"
 say "Installed: $(git -C "$APP" rev-parse --short HEAD 2>/dev/null || echo 'no git') in $APP"
 
 if [ -z "$NO_SETUP" ] && ( : <>/dev/tty ) 2>/dev/null; then
-  exec "$APP/bin/sent-from-my-pi" setup
+  exec "$APP/bin/pi-my-last-email" setup
 fi
-say "Next: sent-from-my-pi setup   (non-interactive: set SFMP_* values, see AGENTS.md)"
+say "Next: pi-my-last-email setup   (non-interactive: set PMLE_* values, see AGENTS.md)"

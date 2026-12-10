@@ -1,51 +1,59 @@
 #!/usr/bin/env python3
-"""sent-from-my-pi bridge: a full Pi agent that you talk to by email. One email thread = one Pi session.
+"""pi-my-last-email bridge: a full Pi agent that you talk to by email. One email thread = one Pi session.
 
 Flow for each new mail in the agent's mailbox (poll every POLL seconds):
 1. Trust check on the raw message (the agent has a shell, so this is strict):
    - one From address, listed in ALLOWED_SENDERS;
    - a valid DKIM signature with d= equal to the From domain that covers From (and To/Cc if DKIM_REQUIRE_TO=1);
      optional selector pinning per domain (DKIM_SELECTORS);
-   - the agent address in To or Cc; Date not older than MAX_AGE_HOURS; Message-ID not seen before;
+   - an agent address in To or Cc; Date not older than MAX_AGE_HOURS; Message-ID not seen before;
    - no auto-reply (Auto-Submitted, Precedence), not from the agent itself.
-2. Thread -> session: In-Reply-To / References map to a session; else a new session (uuid).
-3. "Accepted" reply, then one Pi turn (`pi -p --mode json`). One turn at a time per thread, WORKERS threads at a time.
+2. Commands on the first line, handled by the bridge (the model does not see them):
+   /connect [provider] [api key]   sign in to a model provider through `pi auth login` (link and code by mail)
+   /model [provider/id]            show or set the default model;   /models   list the models that are ready
+3. Thread -> session: In-Reply-To / References map to a session; else a new session (uuid).
+4. "Accepted" reply, then one Pi turn (`pi -p --mode json`). One turn at a time per thread, WORKERS threads at a time.
    A first line "/<alias>" (MODEL_ALIASES) selects the model for the thread. On a usage limit the turn goes on with
-   FALLBACK_MODEL. After a restart the bridge continues each stopped turn in its session.
-4. One reply with the agent's final message. Lines "ATTACH: /abs/path" in it become attachments.
+   FALLBACK_MODEL (or MODEL, when the thread already ran on FALLBACK_MODEL). After a restart the bridge continues
+   each stopped turn in its session.
+5. One reply with the agent's final message. Lines "ATTACH: /abs/path" in it become attachments.
 
-Mail transports: MAIL_IN=imap|resend, MAIL_OUT=smtp|resend. Config: ~/.config/sent-from-my-pi/config.env (KEY=VALUE,
-mode 600, read again for each mail: no restart after a change). The agent's own tool keys go to agent.env in the
-same folder; the bridge passes that file (not config.env) to the agent shell.
+Mail: MAIL_IN = imap | resend | postgres (a table that a webhook fills with raw MIME, for example SendGrid Inbound
+Parse), MAIL_OUT = smtp | resend | sendgrid. Config: ~/.config/pi-my-last-email/config.env (KEY=value, mode 600,
+read again for each mail). A value "!command" is the output of that shell command (for a secret manager).
+The agent's own tool keys go to agent.env in the same folder; the bridge passes that file (not config.env) to the
+agent shell.
 
 CLI:  bridge.py                    run the service
       bridge.py send --to A [--cc B] --subject S --body-file F [--attach P]...
-                                   a new mail from the agent to allowed senders only; a reply opens a session
       bridge.py inject SESSION TEXT a local message into a thread (the report goes by mail in that thread)
-      bridge.py check              config, mailbox login, SMTP login, model credential (no mail is sent)
+      bridge.py check [--turn]     config, mailbox login, SMTP login, model credential (no mail is sent)
+      bridge.py notify TEXT        a service notice
 """
-import argparse, base64, concurrent.futures, email, email.policy, html, imaplib, json, os, re, shutil, signal, smtplib, ssl, subprocess, sys, threading, time, urllib.error, urllib.request, uuid
+import argparse, base64, concurrent.futures, email, email.policy, fcntl, html, imaplib, json, os, pty, re, select, shutil, signal, smtplib, ssl, struct, subprocess, sys, termios, threading, time, urllib.error, urllib.request, uuid
 from email.message import EmailMessage
 from email.utils import formataddr, formatdate, getaddresses, make_msgid, parsedate_to_datetime
 
+VERSION = "0.2.0"
 HOME = os.path.expanduser("~")
 HERE = os.path.dirname(os.path.realpath(__file__))
-CONF_DIR = os.environ.get("SFMP_CONFIG_DIR", os.path.join(HOME, ".config/sent-from-my-pi"))
+CONF_DIR = os.environ.get("PMLE_CONFIG_DIR", os.path.join(HOME, ".config/pi-my-last-email"))
 CONFIG, AGENT_ENV = os.path.join(CONF_DIR, "config.env"), os.path.join(CONF_DIR, "agent.env")
-DATA = os.environ.get("SFMP_DATA_DIR", os.path.join(HOME, ".local/share/sent-from-my-pi"))
-STATE_DIR = os.environ.get("SFMP_STATE_DIR", os.path.join(HOME, ".local/state/sent-from-my-pi"))
+DATA = os.environ.get("PMLE_DATA_DIR", os.path.join(HOME, ".local/share/pi-my-last-email"))
+STATE_DIR = os.environ.get("PMLE_STATE_DIR", os.path.join(HOME, ".local/state/pi-my-last-email"))
 STATE, LOGS = os.path.join(STATE_DIR, "state.json"), os.path.join(STATE_DIR, "log")
 INJECT, NEW_THREADS = os.path.join(STATE_DIR, "inject"), os.path.join(STATE_DIR, "new-threads")
-SESSIONS, INBOX = os.path.join(DATA, "sessions"), os.path.join(DATA, "inbox")
 RESUME = ("The agent service restarted during your work on the last email in this thread, so your last tool call may not have "
           "finished. Check the real state first (files, git, running processes, what was already sent, uploaded or deployed). "
           "Then continue the task from the last email and finish it with the full report. Do not repeat an outside action that is done.")
 LIMIT_RE = re.compile(r"rate.?limit|usage limit|429|quota|overloaded|limit reached", re.I)
 ADDR_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 ATTACH_MAX = 25 * 1024 * 1024
+UA = f"pi-my-last-email/{VERSION}"
 
 lock = threading.RLock()   # re-entrant: log() takes it too
 thread_locks = {}
+_cmd_cache = {}
 
 
 # ---- config ----
@@ -63,17 +71,31 @@ def read_env(path):
     return out
 
 
+def resolve(v):
+    """A value "!command" is the stdout of the command (cached 10 min): keys can stay in a vault file."""
+    if not v.startswith("!"):
+        return v
+    t, out = _cmd_cache.get(v, (0, ""))
+    if time.time() - t > 600:
+        out = subprocess.run(v[1:], shell=True, capture_output=True, text=True, timeout=60).stdout.strip()
+        _cmd_cache[v] = (time.time(), out)
+    return out
+
+
 def cfg():
-    c = read_env(CONFIG)
+    c = {k: resolve(v) for k, v in read_env(CONFIG).items()}
     c.setdefault("AGENT_NAME", "Pi")
     c.setdefault("MAIL_IN", "imap")
-    c.setdefault("MAIL_OUT", "resend" if c["MAIL_IN"] == "resend" else "smtp")
+    c.setdefault("MAIL_OUT", {"resend": "resend"}.get(c["MAIL_IN"], "smtp"))
     c.setdefault("WORKSPACE", os.path.join(HOME, "workspace"))
     for k, v in {"POLL": "30", "WORKERS": "2", "TURN_HOURS": "4", "MAX_AGE_HOURS": "72", "DKIM_REQUIRE_TO": "1",
-                 "IMAP_PORT": "993", "IMAP_FOLDER": "INBOX", "SMTP_PORT": "465"}.items():
+                 "IMAP_PORT": "993", "IMAP_FOLDER": "INBOX", "SMTP_PORT": "465", "INBOUND_TABLE": "inbound"}.items():
         c.setdefault(k, v)
     c.setdefault("SIGNATURE", "-- \nSent from my Pi")
+    c.setdefault("SESSIONS_DIR", os.path.join(DATA, "sessions"))
+    c.setdefault("INBOX_DIR", os.path.join(DATA, "inbox"))
     c["AGENT_ADDRESS"] = c.get("AGENT_ADDRESS", "").lower()
+    c.setdefault("FROM_ADDRESS", c["AGENT_ADDRESS"])
     return c
 
 
@@ -82,12 +104,39 @@ def allowed(c):
 
 
 def agent_addresses(c):
-    return {c["AGENT_ADDRESS"], *[a.lower() for a in ADDR_RE.findall(c.get("EXTRA_AGENT_ADDRESSES", ""))]} - {""}
+    return {c["AGENT_ADDRESS"], c["FROM_ADDRESS"].lower(), *[a.lower() for a in ADDR_RE.findall(c.get("EXTRA_AGENT_ADDRESSES", ""))]} - {""}
 
 
 def aliases(c):
     """MODEL_ALIASES="main=claude-bridge/claude-opus-5-5, grok=xai/grok-4.7" -> {"main": ..., "grok": ...}"""
     return dict(p.split("=", 1) for p in re.split(r"[,\s]+", c.get("MODEL_ALIASES", "")) if "=" in p)
+
+
+def people(c):
+    """PEOPLE="Vlad=v@example.com, Eitan=e@example.com" -> {"v@example.com": "Vlad", ...} (names in the prompt)"""
+    return {a.strip().lower(): n.strip() for n, a in (p.split("=", 1) for p in c.get("PEOPLE", "").split(",") if "=" in p)}
+
+
+def set_config(key, value):
+    """Change one KEY=value line of config.env (mode 600), as the CLI does."""
+    lines = [l for l in (open(CONFIG).read().splitlines() if os.path.exists(CONFIG) else []) if not l.startswith(key + "=")]
+    lines.append(f"{key}={value}")
+    tmp = CONFIG + ".tmp"
+    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+        f.write("\n".join(lines) + "\n")
+    os.replace(tmp, CONFIG)
+
+
+def pi_bin(c):
+    return c.get("PI") or shutil.which("pi") or os.path.join(HOME, ".local/bin/pi")
+
+
+def pi_env(c):
+    pi = pi_bin(c)
+    path = ":".join(p for p in [os.path.dirname(pi), c.get("EXTRA_PATH", ""), f"{HOME}/.local/bin", f"{HOME}/bin",
+                                "/usr/local/bin", "/usr/bin", "/bin"] if p)
+    # The agent shell gets agent.env (tool keys), not config.env (the mailbox password).
+    return {**{k: v for k, v in os.environ.items() if not k.startswith("PMLE_")}, **read_env(AGENT_ENV), "PATH": path}
 
 
 def log(**rec):
@@ -99,7 +148,7 @@ def log(**rec):
     print(line, flush=True)
 
 
-# ---- state: seen Message-IDs, Message-ID -> session, running turns, mailbox cursor ----
+# ---- state: seen ids, Message-ID -> session, running turns, mailbox cursor ----
 def load_state():
     st = json.load(open(STATE)) if os.path.exists(STATE) else {}
     st.setdefault("since", time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime()))
@@ -109,12 +158,13 @@ def load_state():
 
 
 def save_state(st):
-    os.makedirs(STATE_DIR, exist_ok=True)
-    st["seen"], st["msgids"] = st["seen"][-2000:], st["msgids"][-5000:]
-    tmp = STATE + ".tmp"
-    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
-        json.dump(st, f)
-    os.replace(tmp, STATE)
+    with lock:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        st["seen"], st["msgids"] = st["seen"][-2000:], st["msgids"][-5000:]
+        tmp = STATE + ".tmp"
+        with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+            json.dump(st, f)
+        os.replace(tmp, STATE)
 
 
 def merge_new_threads(st):
@@ -129,7 +179,7 @@ def merge_new_threads(st):
             log(event="new_thread_error", file=name, error=str(x))
 
 
-# ---- transports: inbound ----
+# ---- inbound ----
 def imap_connect(c):
     """IMAP_TLS: ssl (default for port 993), starttls (default otherwise) or none (tests, local servers)."""
     port = int(c["IMAP_PORT"])
@@ -173,11 +223,29 @@ def imap_fetch(c, st):
             pass
 
 
+def forget_mail(c, rid):
+    """Delete one message that held a secret (an API key or a sign-in code) from the agent mailbox (IMAP only)."""
+    if not rid.startswith("imap-"):
+        return
+    try:
+        _, validity, uid = rid.split("-")
+        m = imap_connect(c)
+        try:
+            m.select(c["IMAP_FOLDER"])
+            if dict(re.findall(rb"(UIDVALIDITY) (\d+)", m.status(c["IMAP_FOLDER"], "(UIDVALIDITY)")[1][0])).get(b"UIDVALIDITY") == validity.encode():
+                m.uid("store", uid, "+FLAGS", "(\\Deleted)")
+                m.expunge()
+                log(event="mail_deleted", id=rid)
+        finally:
+            m.logout()
+    except Exception as x:
+        log(event="mail_delete_failed", id=rid, error=f"{type(x).__name__}: {x}")
+
+
 def resend_api(c, path, body=None):
     req = urllib.request.Request(f"https://api.resend.com/{path}", method="POST" if body is not None else "GET",
                                  data=json.dumps(body).encode() if body is not None else None,
-                                 headers={"Authorization": f"Bearer {c['RESEND_API_KEY']}", "Content-Type": "application/json",
-                                          "User-Agent": "sent-from-my-pi/0.1"})
+                                 headers={"Authorization": f"Bearer {c['RESEND_API_KEY']}", "Content-Type": "application/json", "User-Agent": UA})
     try:
         with urllib.request.urlopen(req, timeout=60) as r:
             return json.load(r)
@@ -186,22 +254,50 @@ def resend_api(c, path, body=None):
 
 
 def resend_fetch(c, st):
-    """Yield (id, raw) for each mail that Resend received for the agent address since the first start."""
+    """Yield (id, raw) for each mail that Resend received for an agent address since the first start."""
     for e in sorted(resend_api(c, "emails/receiving?limit=50").get("data", []), key=lambda x: x.get("created_at", "")):
         if e["id"] in st["seen"] or e.get("created_at", "")[:19].replace(" ", "T") < st["since"]:
             continue
         if not agent_addresses(c) & {a.lower() for a in (e.get("to") or []) + (e.get("cc") or [])}:
             continue
         url = (resend_api(c, f"emails/receiving/{e['id']}").get("raw") or {}).get("download_url")
-        raw = urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "sent-from-my-pi/0.1"}), timeout=60).read()
+        raw = urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": UA}), timeout=60).read()
         yield e["id"], raw
 
 
-# ---- transports: outbound ----
+def pg_fetch(c, st):
+    """Yield (id, raw) for each new row of INBOUND_TABLE (id, raw, processed_at, result) in INBOUND_DB_URL.
+    A webhook fills the table (contrib/sendgrid-inbound-parse). The row is marked and its raw MIME cleared first:
+    a crash must not run a task twice, and the raw mail can hold a key."""
+    import psycopg
+    t = re.sub(r"[^\w.]", "", c["INBOUND_TABLE"])
+    with psycopg.connect(c["INBOUND_DB_URL"], autocommit=True, connect_timeout=30) as db:
+        rows = db.execute(f"select id, raw from {t} where processed_at is null order by id limit 20").fetchall()
+        for row_id, raw in rows:
+            db.execute(f"update {t} set processed_at = now(), raw = null where id = %s", (row_id,))
+            if raw:
+                yield f"pg-{row_id}", raw.encode("utf-8", "surrogateescape") if isinstance(raw, str) else bytes(raw)
+
+
+def pg_result(c, rid, result):
+    if not rid.startswith("pg-"):
+        return
+    try:
+        import psycopg
+        t = re.sub(r"[^\w.]", "", c["INBOUND_TABLE"])
+        with psycopg.connect(c["INBOUND_DB_URL"], autocommit=True, connect_timeout=30) as db:
+            db.execute(f"update {t} set result = %s where id = %s", (result[:500], int(rid[3:])))
+    except Exception as x:
+        log(event="db_error", id=rid, error=f"{type(x).__name__}: {x}")
+
+
+FETCH = {"imap": imap_fetch, "resend": resend_fetch, "postgres": pg_fetch}
+
+
+# ---- outbound ----
 def send_mail(c, to, subject, text, cc=(), reply_to_msgid=None, refs=(), files=(), auto=False):
     """Send one plain-text mail. Return its Message-ID (a reply to it maps back to the session)."""
-    domain = c["AGENT_ADDRESS"].split("@")[-1]
-    msgid = make_msgid(domain=domain)
+    msgid = make_msgid(domain=c["FROM_ADDRESS"].split("@")[-1])
     if c.get("SIGNATURE") and not auto:
         text = text.rstrip() + "\n\n" + c["SIGNATURE"].replace("\\n", "\n")
     headers = {"Message-ID": msgid}
@@ -223,25 +319,49 @@ def send_mail(c, to, subject, text, cc=(), reply_to_msgid=None, refs=(), files=(
             continue
         atts.append((os.path.basename(p), data))
     text += notes
-    if os.environ.get("SFMP_DRY_SEND"):
+    sender = formataddr((c["AGENT_NAME"], c["FROM_ADDRESS"]))
+    reply_to = c["AGENT_ADDRESS"] if c["AGENT_ADDRESS"] != c["FROM_ADDRESS"].lower() else ""
+    if os.environ.get("PMLE_DRY_SEND"):
         log(event="dry_send", to=list(to), cc=list(cc), subject=subject, chars=len(text), msgid=msgid, attachments=len(atts), text=text[:2000])
         return msgid
     if c["MAIL_OUT"] == "resend":
         # Resend makes its own Message-ID (a custom one is not documented). Replies still map to the session through
         # the References chain, which holds the sender's own Message-IDs; a reply to `send` mail opens a new session.
-        body = {"from": formataddr((c["AGENT_NAME"], c["AGENT_ADDRESS"])), "to": list(to), "subject": subject, "text": text,
+        body = {"from": sender, "to": list(to), "subject": subject, "text": text,
                 "headers": {k: v for k, v in headers.items() if k != "Message-ID"}}
         if cc:
             body["cc"] = list(cc)
+        if reply_to:
+            body["reply_to"] = reply_to
         if atts:
             body["attachments"] = [{"filename": n, "content": base64.b64encode(d).decode()} for n, d in atts]
         resend_api(c, "emails", body)
         return msgid
+    if c["MAIL_OUT"] == "sendgrid":
+        pers = {"to": [{"email": a} for a in to]}
+        if cc:
+            pers["cc"] = [{"email": a} for a in cc if a not in to]
+        body = {"personalizations": [pers], "from": {"email": c["FROM_ADDRESS"], "name": c["AGENT_NAME"]},
+                "subject": subject, "content": [{"type": "text/plain", "value": text}], "headers": headers,
+                "tracking_settings": {"click_tracking": {"enable": False, "enable_text": False},
+                                      "open_tracking": {"enable": False}, "subscription_tracking": {"enable": False}}}
+        if reply_to:
+            body["reply_to"] = {"email": reply_to, "name": c["AGENT_NAME"]}
+        if atts:
+            body["attachments"] = [{"filename": n, "content": base64.b64encode(d).decode()} for n, d in atts]
+        req = urllib.request.Request("https://api.sendgrid.com/v3/mail/send", method="POST", data=json.dumps(body).encode(),
+                                     headers={"Authorization": f"Bearer {c['SENDGRID_API_KEY']}", "Content-Type": "application/json", "User-Agent": UA})
+        try:
+            urllib.request.urlopen(req, timeout=60).read()
+        except urllib.error.HTTPError as x:
+            raise RuntimeError(f"SendGrid {x.code}: {x.read()[:300]!r}")
+        return msgid
     m = EmailMessage()
-    m["From"] = formataddr((c["AGENT_NAME"], c["AGENT_ADDRESS"]))
-    m["To"] = ", ".join(to)
+    m["From"], m["To"] = sender, ", ".join(to)
     if cc:
         m["Cc"] = ", ".join(cc)
+    if reply_to:
+        m["Reply-To"] = reply_to
     m["Subject"], m["Date"] = subject, formatdate(localtime=False)
     for k, v in headers.items():
         m[k] = v
@@ -285,14 +405,14 @@ def notify(c, text):
 
 # ---- trust check ----
 def dkim_ok(c, raw, msg, sender):
-    """(True, to_signed) if a valid DKIM signature with d=<From domain> covers From (and To/Cc when required)."""
+    """True if a valid DKIM signature with d=<From domain> covers From (and To/Cc when DKIM_REQUIRE_TO=1)."""
     import dkim
     from dkim.util import parse_tag_value
     dom = sender.split("@")[1]
     pins = {d.strip().lower(): {s.strip().lower() for s in ss.split(",")}
             for d, ss in (p.split("=", 1) for p in c.get("DKIM_SELECTORS", "").split(";") if "=" in p)}
-    dnsfunc = test_dns() if os.environ.get("SFMP_TEST_DKIM_DNS") else None
-    for i, (k, sig) in enumerate((k, v) for k, v in msg.items() if k.lower() == "dkim-signature"):
+    dnsfunc = test_dns() if os.environ.get("PMLE_TEST_DKIM_DNS") else None
+    for i, sig in enumerate(v for k, v in msg.items() if k.lower() == "dkim-signature"):
         try:
             tags = parse_tag_value(re.sub(r"\s+", "", str(sig)).encode())
             d, sel = tags[b"d"].decode().lower(), tags[b"s"].decode().lower()
@@ -304,21 +424,19 @@ def dkim_ok(c, raw, msg, sender):
         if dom in pins and sel not in pins[dom]:
             log(event="dkim_selector_rejected", sender=sender, selector=sel)
             continue
-        to_signed = bool({"to", "cc"} & h)
-        if c["DKIM_REQUIRE_TO"] == "1" and not to_signed:
+        if c["DKIM_REQUIRE_TO"] == "1" and not {"to", "cc"} & h:
             continue
         try:
-            ok = dkim.DKIM(raw).verify(idx=i, dnsfunc=dnsfunc) if dnsfunc else dkim.DKIM(raw).verify(idx=i)
-            if ok:
-                return True, to_signed
+            if dkim.DKIM(raw).verify(idx=i, **({"dnsfunc": dnsfunc} if dnsfunc else {})):
+                return True
         except Exception as x:
             log(event="dkim_error", sender=sender, error=f"{type(x).__name__}: {x}")
-    return False, False
+    return False
 
 
 def test_dns():
-    """Tests only: SFMP_TEST_DKIM_DNS is a JSON file {"<selector>._domainkey.<domain>.": "v=DKIM1; k=rsa; p=..."}."""
-    recs = json.load(open(os.environ["SFMP_TEST_DKIM_DNS"]))
+    """Tests only: PMLE_TEST_DKIM_DNS is a JSON file {"<selector>._domainkey.<domain>.": "v=DKIM1; k=rsa; p=..."}."""
+    recs = json.load(open(os.environ["PMLE_TEST_DKIM_DNS"]))
     return lambda name, timeout=5: recs.get(name.decode() if isinstance(name, bytes) else name, "").encode()
 
 
@@ -342,14 +460,16 @@ def verify(c, raw, msg):
         return sender, "no Date"
     if age > int(c["MAX_AGE_HOURS"]) * 3600:
         return sender, f"Date is {int(age // 3600)} h old"
-    ok, _ = dkim_ok(c, raw, msg, sender)
-    if not ok:
+    if not dkim_ok(c, raw, msg, sender):
         need = "From and To" if c["DKIM_REQUIRE_TO"] == "1" else "From"
         return sender, f"no valid DKIM signature with d={sender.split('@')[1]} over {need}"
     return sender, None
 
 
 # ---- message parts ----
+QUOTE_RE = re.compile(r"^(On .+ wrote:|.+ (пишет|написал[аи]?):|Le .+ a écrit ?:|Am .+ schrieb .+:|-{2,} ?Original Message|_{10,}|From: .+)")
+
+
 def body_text(msg, strip_quote):
     part = msg.get_body(preferencelist=("plain", "html"))
     t = part.get_content() if part else ""
@@ -358,19 +478,19 @@ def body_text(msg, strip_quote):
     if strip_quote:  # the session holds the earlier mail; drop the quote (keep forwarded mail: it is new)
         keep = []
         for line in t.splitlines():
-            if line.startswith(">") or re.match(r"^(On .+ wrote:|.+ (пишет|написал[аи]?):|Le .+ a écrit ?:|Am .+ schrieb .+:|-{2,} ?Original Message|_{10,})", line.strip()):
+            if line.startswith(">") or QUOTE_RE.match(line.strip()):
                 break
             keep.append(line)
         t = "\n".join(keep)
     return re.sub(r"\n{3,}", "\n\n", t.replace("\r", "")).strip()[:60000]
 
 
-def save_attachments(msg, sid):
+def save_attachments(c, msg, sid):
     out = []
     for part in msg.iter_attachments():
         name = re.sub(r"[^\w.\-]+", "_", part.get_filename() or "file")[:120]
         data = part.get_payload(decode=True) or b""
-        d = os.path.join(INBOX, sid)
+        d = os.path.join(c["INBOX_DIR"], sid)
         os.makedirs(d, exist_ok=True)
         path = os.path.join(d, f"{time.strftime('%Y%m%dT%H%M%S')}-{name}")
         open(path, "wb").write(data)
@@ -393,24 +513,277 @@ def reply(c, st, r, text, files=(), auto=False):
     return out
 
 
+# ---- model logins by mail: /connect, /model, /models ----
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07|\x1b[()][0-9A-Za-z]|\r")
+SECRET_RE = re.compile(r"(sk-[\w-]{12,}|sk-ant-[\w-]{12,}|gh[opsu]_\w{20,}|xai-[\w-]{20,}|AIza[\w-]{30,}|[A-Za-z0-9_\-]{48,})")
+SUBSCRIPTIONS = {  # provider id -> what the person signs in with (pi auth login)
+    "anthropic": "Claude Pro or Max (Anthropic sign-in)",
+    "claude": "Claude Pro or Max through Claude Code (installs Claude Code + pi-claude-agent-sdk, then the Anthropic sign-in)",
+    "openai-codex": "ChatGPT Plus or Pro, Codex models (device code)",
+    "openai": "ChatGPT plan, OpenAI API models (sign-in link)",
+    "github-copilot": "GitHub Copilot (device code)",
+    "xai": "SuperGrok or X Premium (device code)",
+    "google-ai-ultra": "Google AI Ultra (sign-in link)",
+    "kimi-coding": "Kimi Code (device code)",
+    "meta": "Meta Muse (device code)",
+    "openrouter": "OpenRouter account (sign-in link)",
+}
+API_KEY_EXAMPLES = "anthropic, openai, google (Gemini), xai, openrouter, deepseek, mistral, groq, cerebras, together, fireworks, zai, moonshotai, minimax, huggingface, vercel-ai-gateway"
+logins = {}   # sender -> Login that waits for the next mail of that sender (a code or a redirect URL)
+
+
+class Login:
+    """One `pi auth login <provider> --no-browser [--api-key]` in a pseudo-terminal. Pi prints a link and a device code,
+    or a link and a prompt for the code / redirect URL, or a prompt for an API key. The bridge mails the text and types
+    the person's answer. The credential goes to Pi's auth.json on this server; it never goes to the model."""
+
+    def __init__(self, c, provider, api_key=False):
+        self.provider, self.t0 = provider, time.time()
+        master, slave = pty.openpty()
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 4000, 0, 0))
+        env = {**pi_env(c), "TERM": "dumb", "BROWSER": "/bin/true", "NO_COLOR": "1"}
+        cmd = [pi_bin(c), "auth", "login", provider] + (["--api-key"] if api_key else ["--no-browser"])
+        self.p = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave, env=env, cwd=HOME, start_new_session=True, close_fds=True)
+        os.close(slave)
+        self.fd, self.buf, self.pos = master, "", 0
+
+    def read(self, secs, quiet=2.0):
+        """Read until the process ends, or the output is quiet for `quiet` s after some output, or `secs` pass."""
+        end, last = time.time() + secs, None
+        while time.time() < end:
+            if select.select([self.fd], [], [], 0.3)[0]:
+                try:
+                    chunk = os.read(self.fd, 65536)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                self.buf += ANSI_RE.sub("", chunk.decode(errors="replace"))
+                last = time.time()
+            elif self.p.poll() is not None:
+                break
+            elif last and time.time() - last > quiet:
+                break
+        new, self.pos = self.buf[self.pos:], len(self.buf)
+        return new
+
+    def send(self, line):
+        os.write(self.fd, line.encode() + b"\r")
+
+    def wait(self, secs):
+        try:
+            return self.p.wait(timeout=secs)
+        except subprocess.TimeoutExpired:
+            return None
+
+    def close(self):
+        try:
+            os.killpg(self.p.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        self.p.wait()
+        try:
+            os.close(self.fd)
+        except OSError:
+            pass
+
+
+KEY_RE = re.compile(r"(sk-[\w-]{12,}|gh[opsu]_\w{20,}|xai-[\w-]{20,}|AIza[\w-]{30,})")
+
+
+def clean(text, strict=True):
+    """Pi output for a mail. strict: hide every long token (error text); else only key shapes (a sign-in link stays whole)."""
+    return (SECRET_RE if strict else KEY_RE).sub("[hidden]", re.sub(r"[ \t]+\n", "\n", text)).strip()
+
+
+def provider_ready(c, provider):
+    r = subprocess.run([pi_bin(c), "auth", "check", "--provider", provider], env=pi_env(c), capture_output=True, text=True, timeout=120)
+    return r.returncode == 0
+
+
+def model_ready(c, model):
+    what = ["--provider", "anthropic"] if model.startswith("claude-bridge/") else ["--model", model]
+    r = subprocess.run([pi_bin(c), "auth", "check", *what], env=pi_env(c), capture_output=True, text=True, timeout=120)
+    return r.returncode == 0, (r.stdout or r.stderr).strip().splitlines()[-1:] or [""]
+
+
+def ready_models(c, search=""):
+    r = subprocess.run([pi_bin(c), "--list-models"] + ([search] if search else []), env=pi_env(c), capture_output=True, text=True, timeout=120)
+    out = []
+    for line in r.stdout.splitlines():
+        p = line.split()
+        if len(p) >= 2 and p[0] not in ("provider", "No") and re.match(r"^[\w.-]+$", p[0]):
+            out.append(f"{p[0]}/{p[1]}")
+    return out
+
+
+def setup_claude_code(c):
+    """`/connect claude`: Claude Code + the Pi package pi-claude-agent-sdk (provider claude-bridge), then Anthropic."""
+    env = pi_env(c)
+    if not shutil.which("claude", path=env["PATH"]):
+        subprocess.run(["npm", "install", "-g", "--prefix", os.path.join(HOME, ".local"), "--silent", "@anthropic-ai/claude-code"],
+                       env=env, capture_output=True, text=True, timeout=600, check=True)
+    if "pi-claude-agent-sdk" not in subprocess.run([pi_bin(c), "list"], env=env, capture_output=True, text=True, timeout=120).stdout:
+        subprocess.run([pi_bin(c), "install", "npm:pi-claude-agent-sdk"], env=env, capture_output=True, text=True, timeout=600, check=True)
+    f = os.path.join(HOME, ".pi/agent/claude-bridge.json")
+    j = json.load(open(f)) if os.path.exists(f) else {}
+    j["pathToClaudeCodeExecutable"] = shutil.which("claude", path=env["PATH"])
+    j.setdefault("provider", {}).setdefault("strictMcpConfig", True)
+    json.dump(j, open(f, "w"), indent=2)
+
+
+def connected(c, st, r, provider, output=""):
+    """The login ended. Check it, then mail the result with the models that are now ready."""
+    if provider_ready(c, "anthropic" if provider == "claude" else provider):
+        models = ready_models(c, "claude-bridge" if provider == "claude" else provider)
+        if provider == "claude":
+            models = [m for m in models if m.startswith("claude-bridge/")] or models
+        cur = c.get("MODEL", "")
+        tip = (f"The default model is {cur}." if cur else "There is no default model yet.")
+        reply(c, st, r, f"Connected: {provider}. Pi stored the login on the server.\n\n{tip} To make one of these the default, "
+              f"reply with a first line /model <provider/model>:\n" + "\n".join(models[:40] or ["(Pi lists no model for this provider)"]), auto=True)
+        notify(c, f"{r['sender']} connected the model provider {provider}.")
+        log(event="connected", sender=r["sender"], provider=provider)
+    else:
+        reply(c, st, r, f"The sign-in to {provider} did not finish. Send /connect {provider} for a new link."
+              + (f"\n\nPi said:\n{clean(output)[-800:]}" if output.strip() else ""), auto=True)
+        log(event="connect_failed", sender=r["sender"], provider=provider)
+
+
+def watch_device_login(c, st, r, lg):
+    """A device-code login ends by itself after the person approves on the provider's site (15 min limit)."""
+    code = lg.wait(15 * 60)
+    if getattr(lg, "cancelled", False):   # a newer /connect of the same sender replaced this login
+        return
+    lg.read(2)
+    if logins.get(r["sender"]) is lg:
+        logins.pop(r["sender"], None)
+    lg.close()
+    if code is None:
+        reply(c, st, r, f"The sign-in link for {lg.provider} expired after 15 minutes. Send /connect {lg.provider} for a new one.", auto=True)
+    else:
+        connected(c, st, r, lg.provider)
+
+
+def command(c, st, rid, r, text):
+    """Handle /connect, /model, /models. Return True when the mail was a command."""
+    words = text.split()
+    cmd = words[0].lower() if words else ""
+    if cmd == "/models":
+        ms = ready_models(c)
+        reply(c, st, r, f"Models with a login on this server ({len(ms)}):\n" + "\n".join(ms[:120]) +
+              f"\n\nDefault: {c.get('MODEL') or '(none)'}. Fallback: {c.get('FALLBACK_MODEL') or '(none)'}.", auto=True)
+        return True
+    if cmd == "/model":
+        if len(words) < 2:
+            reply(c, st, r, f"Default model: {c.get('MODEL') or '(none)'}. Fallback: {c.get('FALLBACK_MODEL') or '(none)'}.\n"
+                  "To change it: /model <provider/model>. To see the models: /models.", auto=True)
+            return True
+        ok, why = model_ready(c, words[1])
+        if ok:
+            set_config("MODEL", words[1])
+            log(event="model_set", sender=r["sender"], model=words[1])
+        reply(c, st, r, f"Default model is now {words[1]}." if ok else
+              f"{words[1]} is not ready ({why[0]}). Send /connect <provider> first, or /models for the list.", auto=True)
+        return True
+    if cmd != "/connect":
+        return False
+    if len(words) < 2:
+        reply(c, st, r, "Connect a model provider. Reply with one line:\n\n"
+              "Subscription sign-in (I mail you a link and a code):\n"
+              + "\n".join(f"  /connect {k}   {v}" for k, v in SUBSCRIPTIONS.items())
+              + f"\n\nAPI key: /connect <provider> <key>. Providers: {API_KEY_EXAMPLES} and the others in Pi's docs/providers.md. "
+              "I delete a mail with a key from the agent mailbox (IMAP) after I read it; delete it from your Sent folder too.\n\n"
+              "Use your own subscription for your own agent only. Most plans do not permit other people on your login.", auto=True)
+        return True
+    provider, key = words[1].lower(), (words[2] if len(words) > 2 else "")
+    if not re.fullmatch(r"[a-z0-9][a-z0-9.-]{1,40}", provider):
+        reply(c, st, r, "That is not a provider id. Send /connect for the list.", auto=True)
+        return True
+    old = logins.pop(r["sender"], None)
+    if old:
+        old.cancelled = True
+        old.close()
+    if key:
+        forget_mail(c, rid)
+    if provider == "claude":
+        try:
+            setup_claude_code(c)
+        except Exception as x:
+            reply(c, st, r, f"I could not install Claude Code here: {type(x).__name__}: {str(x)[:300]}", auto=True)
+            return True
+    lg = Login(c, "anthropic" if provider == "claude" else provider, api_key=bool(key))
+    lg.provider = provider
+    out = lg.read(40)
+    if re.search(r"Enterprise URL|enterprise domain", out, re.I):   # GitHub Copilot: blank = github.com
+        lg.send("")
+        out += lg.read(40)
+    if key and re.search(r"API key", out, re.I):
+        lg.send(key)
+        out = lg.read(60, quiet=5)
+    if lg.p.poll() is not None or (key and lg.wait(30) is not None):
+        out += lg.read(2)
+        lg.close()
+        connected(c, st, r, provider, out)
+        return True
+    if key:
+        lg.close()
+        reply(c, st, r, f"Pi did not take the key for {provider}:\n\n{clean(out)[-800:]}", auto=True)
+        return True
+    shown = clean(out, strict=False)
+    lg.sid = r["sid"]
+    if re.search(r"Waiting for (authentication|authorization)", out, re.I):   # device code: Pi polls by itself
+        logins[r["sender"]] = lg
+        reply(c, st, r, f"Sign in to {provider} (the link works for 15 minutes):\n\n{shown}\n\n"
+              "Open the link on any device, enter the code and approve. I write to this thread when Pi gets the login.", auto=True)
+        threading.Thread(target=watch_device_login, args=(c, st, r, lg), daemon=True).start()
+    elif re.search(r"paste|enter .*(code|key)|redirect URL", out, re.I):
+        logins[r["sender"]] = lg
+        what = "the API key" if re.search(r"API key", out, re.I) else "the code or the full address from the browser's address bar"
+        reply(c, st, r, f"Sign in to {provider} (the link works for 15 minutes):\n\n{shown}\n\n"
+              f"Open the link in any browser and approve. Then reply to this mail with {what} alone on the first line. "
+              "I delete your reply from the agent mailbox after I read it.", auto=True)
+    else:
+        lg.close()
+        reply(c, st, r, f"Pi did not start a sign-in for {provider}. Its output:\n\n{shown[-1500:] or '(nothing)'}\n\nSend /connect for the list.", auto=True)
+    log(event="connect_started", sender=r["sender"], provider=provider)
+    return True
+
+
+def login_answer(c, st, rid, r, text):
+    """The next mail of a sender with a waiting login: its first line goes into Pi's prompt."""
+    lg = logins.get(r["sender"])
+    first = next((l.strip() for l in text.splitlines() if l.strip()), "")
+    if not lg or getattr(lg, "sid", None) != r["sid"] or lg.p.poll() is not None or not first or first.startswith("/") \
+            or time.time() - lg.t0 > 15 * 60:
+        return False
+    logins.pop(r["sender"], None)
+    forget_mail(c, rid)
+    lg.send(first)
+    out = lg.read(60, quiet=5).replace(first, "[your reply]")
+    code = lg.wait(60)
+    lg.close()
+    if code == 0:
+        connected(c, st, r, lg.provider, out)
+    else:
+        reply(c, st, r, f"The sign-in to {lg.provider} did not work. Send /connect {lg.provider} for a new link.\n\nPi said:\n{clean(out)[-600:]}", auto=True)
+        log(event="connect_failed", sender=r["sender"], provider=lg.provider)
+    return True
+
+
 # ---- one Pi turn ----
 def run_pi(c, sid, prompt, model):
-    if os.environ.get("SFMP_FAKE_PI"):  # tests: no model call
+    if os.environ.get("PMLE_FAKE_PI"):  # tests: no model call
         return f"[fake Pi] session {sid[:8]}, model {model}, prompt {len(prompt)} chars:\n{prompt[:600]}", "", 0
-    pi = c.get("PI") or shutil.which("pi") or os.path.join(HOME, ".local/bin/pi")
     prompt_file = os.path.join(CONF_DIR, "system-prompt.md")
     if not os.path.exists(prompt_file):
         prompt_file = os.path.join(HERE, "system-prompt.md")
-    cmd = [pi, "-p", "--mode", "json", "--session-dir", SESSIONS, "--session-id", sid,
+    cmd = [pi_bin(c), "-p", "--mode", "json", "--session-dir", c["SESSIONS_DIR"], "--session-id", sid,
            "--append-system-prompt", open(prompt_file).read().replace("{AGENT_ADDRESS}", c["AGENT_ADDRESS"])]
     if model:
         cmd += ["--model", model]
-    path = ":".join(p for p in [os.path.dirname(pi), c.get("EXTRA_PATH", ""), f"{HOME}/.local/bin", f"{HOME}/bin",
-                                "/usr/local/bin", "/usr/bin", "/bin"] if p)
-    # The agent shell gets agent.env (tool keys), not config.env (the mailbox password).
-    env = {**{k: v for k, v in os.environ.items() if not k.startswith("SFMP_")}, **read_env(AGENT_ENV), "PATH": path}
     os.makedirs(c["WORKSPACE"], exist_ok=True)
-    p = subprocess.Popen(cmd + [prompt], cwd=c["WORKSPACE"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    p = subprocess.Popen(cmd + [prompt], cwd=c["WORKSPACE"], env=pi_env(c), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                          text=True, start_new_session=True)
     limit = int(float(c["TURN_HOURS"]) * 3600)
     try:
@@ -451,10 +824,10 @@ def turn(st, rid, r, prompt):
         model = aliases(c).get(st["models"].get(sid, ""), "") or c.get("MODEL", "")
         t0 = time.time()
         out, error, tools = run_pi(c, sid, prompt, model)
-        if error and LIMIT_RE.search(error) and c.get("FALLBACK_MODEL"):
-            log(event="fallback", session=sid, error=error, to=c["FALLBACK_MODEL"])
-            out, error, t2 = run_pi(c, sid, "The last turn stopped on a usage limit. Continue the task from the email above and finish it.",
-                                    c["FALLBACK_MODEL"])
+        other = c.get("MODEL", "") if model == c.get("FALLBACK_MODEL") else c.get("FALLBACK_MODEL", "")
+        if error and LIMIT_RE.search(error) and other and other != model:
+            log(event="fallback", session=sid, error=error, to=other)
+            out, error, t2 = run_pi(c, sid, "The last turn stopped on a usage limit. Continue the task from the email above and finish it.", other)
             tools += t2
         mins = round((time.time() - t0) / 60, 1)
         attach = re.findall(r"^ATTACH:\s*(\S.*?)\s*$", out, re.M)
@@ -470,6 +843,9 @@ def turn(st, rid, r, prompt):
     log(event="replied", session=sid, minutes=mins, tools=tools, error=error, chars=len(report), attachments=len(attach))
     if error:
         notify(c, f"Turn error in \"{r['subject']}\" ({r['sender']}), session {sid}: {error[:500]}")
+    elif c.get("NOTIFY_EACH") == "1":
+        notify(c, f"\"{r['subject']}\" ({r['sender']}): replied, {mins} min, {tools} tools, {len(report)} chars, "
+               f"{model or 'default'}. Session {sid[:8]}: pi --session-dir {c['SESSIONS_DIR']} --session {sid}")
 
 
 # ---- one inbound mail ----
@@ -488,37 +864,46 @@ def handle(rid, raw, st):
         reason = "Message-ID seen before"
     if reason:
         log(event="dropped", id=rid, reason=reason, sender=sender, subject=subject)
-        if sender in allowed(c) and reason not in ("auto-reply or bulk mail",):
+        if sender in allowed(c) and reason != "auto-reply or bulk mail":
             notify(c, f"Dropped mail \"{subject}\" from {sender}: {reason}")
-        return
+        return f"dropped: {reason}"
     with lock:
         sid = next((st["threads"][x] for x in reversed(refs) if x in st["threads"]), None)
-        known = sid is not None and any(sid in f for f in (os.listdir(SESSIONS) if os.path.isdir(SESSIONS) else []))
+        known = sid is not None and os.path.isdir(c["SESSIONS_DIR"]) and any(sid in f for f in os.listdir(c["SESSIONS_DIR"]))
         sid = sid or str(uuid.uuid4())
         st["threads"][msgid] = sid
         save_state(st)
     # a reply to the agent's own first mail (bridge.py send) has no session yet: keep the quote, it is the context
     text = body_text(msg, bool(refs) and known)
+    r = {"sid": sid, "sender": sender, "subject": subject, "msgid": msgid, "refs": refs}
+    if login_answer(c, st, rid, r, text) or (text.startswith("/") and command(c, st, rid, r, body_text(msg, True))):
+        log(event="command", sender=sender, subject=subject, command=text.split()[0][:30] if text.split() else "login answer")
+        return "accepted: command"
     m = re.match(r"\s*/([\w.-]+)\b", text)
     if m and m.group(1) in aliases(c):
         text = text[m.end():].lstrip(" .:,-")
         with lock:
             st["models"][sid] = m.group(1)
             save_state(st)
-    files = save_attachments(msg, sid)
-    r = {"sid": sid, "sender": sender, "subject": subject, "msgid": msgid, "refs": refs}
+    if not (aliases(c).get(st["models"].get(sid, "")) or c.get("MODEL")):
+        reply(c, st, r, "The agent has no model yet. Send me a mail with one line: /connect", auto=True)
+        log(event="no_model", sender=sender, subject=subject)
+        return "accepted: no model"
+    files = save_attachments(c, msg, sid)
     ru = bool(re.search(r"[а-яё]", text.lower()))
     reply(c, st, r, (f"Принято. Работаю над задачей и пришлю полный отчёт в эту ветку.\nСессия {sid[:8]}." if ru else
                      f"Accepted. I work on the task now and will send the full report to this thread.\nSession {sid[:8]}.")
           + ("" if not known else (" Контекст ветки загружен." if ru else " The earlier mail of this thread is in the session.")),
           auto=True)
-    prompt = (f"Email from {sender}\nSubject: {subject}\nDate: {msg.get('Date')}\n"
+    who = people(c).get(sender)
+    prompt = (f"Email from {who + ' <' + sender + '>' if who else sender}\nSubject: {subject}\nDate: {msg.get('Date')}\n"
               + ("Attachments saved:\n" + "\n".join(files) + "\n" if files else "") + f"\n{text}")
     log(event="request", sender=sender, subject=subject, session=sid, new=not known, text=text[:300], files=len(files),
         model=st["models"].get(sid, "default"))
     with lock:
         st["last"][sid] = r
     turn(st, rid, r, prompt)
+    return "accepted"
 
 
 def injected(st):
@@ -548,26 +933,28 @@ def injected(st):
 def main():
     st = load_state()
     c = cfg()
-    log(event="start", mailbox=c["AGENT_ADDRESS"], mail_in=c["MAIL_IN"], mail_out=c["MAIL_OUT"], resume=len(st["running"]))
+    log(event="start", version=VERSION, mailbox=c["AGENT_ADDRESS"], mail_in=c["MAIL_IN"], mail_out=c["MAIL_OUT"], resume=len(st["running"]))
     pool = concurrent.futures.ThreadPoolExecutor(int(c["WORKERS"]))
 
     def guarded(fn, label, *a):
         def run():
             try:
-                fn(*a)
+                result = fn(*a)
             except Exception as x:  # one bad mail must not stop the service
-                log(event="error", id=label, error=f"{type(x).__name__}: {x}")
-                notify(cfg(), f"sent-from-my-pi error on {label}: {type(x).__name__}: {x}")
+                result = f"error: {type(x).__name__}: {x}"
+                log(event="error", id=label, error=result)
+                notify(cfg(), f"pi-my-last-email error on {label}: {type(x).__name__}: {x}")
+            if isinstance(result, str):
+                pg_result(cfg(), label, result)
         pool.submit(run)
 
     for rid, r in list(st["running"].items()):
         log(event="resume", session=r["sid"], subject=r["subject"])
         guarded(turn, rid, st, rid, r, RESUME)
     if st["running"]:
-        notify(c, f"sent-from-my-pi restarted; it continues {len(st['running'])} stopped turns: "
+        notify(c, f"pi-my-last-email restarted; it continues {len(st['running'])} stopped turns: "
                + "; ".join(r["subject"] for r in st["running"].values()))
 
-    fetch = {"imap": imap_fetch, "resend": resend_fetch}
     fails = 0
     while True:
         c = cfg()
@@ -576,27 +963,26 @@ def main():
         for rid, r, prompt in injected(st):
             guarded(turn, rid, st, rid, r, prompt)
         try:
-            for rid, raw in fetch[c["MAIL_IN"]](c, st):
+            for rid, raw in FETCH[c["MAIL_IN"]](c, st):
                 with lock:
                     if rid in st["seen"]:
                         continue
                     st["seen"].append(rid)  # mark first: a crash must not run a task twice
                     save_state(st)
                 guarded(handle, rid, rid, raw, st)
-            with lock:
-                save_state(st)
+            save_state(st)
             fails = 0
         except Exception as x:
             fails += 1
             log(event="poll_error", error=f"{type(x).__name__}: {x}")
             if fails == max(1, 1800 // int(c["POLL"])):
-                notify(c, f"sent-from-my-pi cannot read the mailbox for 30 min: {type(x).__name__}: {x}")
+                notify(c, f"pi-my-last-email cannot read the mailbox for 30 min: {type(x).__name__}: {x}")
         time.sleep(int(c["POLL"]))
 
 
 # ---- CLI ----
 def cli_send(argv):
-    ap = argparse.ArgumentParser(prog="bridge.py send")
+    ap = argparse.ArgumentParser(prog="pi-my-last-email send")
     ap.add_argument("--to", action="append", required=True)
     ap.add_argument("--cc", action="append", default=[])
     ap.add_argument("--subject", required=True)
@@ -616,7 +1002,7 @@ def cli_send(argv):
 
 def cli_inject(argv):
     if len(argv) != 2:
-        sys.exit("usage: bridge.py inject SESSION_ID_OR_PREFIX TEXT")
+        sys.exit("usage: pi-my-last-email inject SESSION_ID_OR_PREFIX TEXT")
     os.makedirs(INJECT, mode=0o700, exist_ok=True)
     p = os.path.join(INJECT, f"{time.strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:6]}.json")
     json.dump({"session": argv[0], "text": argv[1]}, open(p, "w"))
@@ -647,9 +1033,15 @@ def cli_check(argv):
             typ, data = m.status(c["IMAP_FOLDER"], "(MESSAGES UIDNEXT)")
             m.logout()
             line(True, f"IMAP login {c.get('IMAP_HOST')}: {data[0].decode(errors='replace')}")
-        else:
+        elif c["MAIL_IN"] == "resend":
             n = len(resend_api(c, "emails/receiving?limit=1").get("data", []))
             line(True, f"Resend inbound API answers ({n} mail listed)")
+        else:
+            import psycopg
+            t = re.sub(r"[^\w.]", "", c["INBOUND_TABLE"])
+            with psycopg.connect(c["INBOUND_DB_URL"], connect_timeout=30) as db:
+                n = db.execute(f"select count(*) from {t} where processed_at is null").fetchone()[0]
+            line(True, f"inbound table {t}: {n} new rows")
     except Exception as x:
         line(False, f"inbound {c['MAIL_IN']}: {type(x).__name__}: {x}")
     try:
@@ -657,19 +1049,19 @@ def cli_check(argv):
             smtp_connect(c).quit()
             line(True, f"SMTP login {c.get('SMTP_HOST') or c.get('IMAP_HOST', '').replace('imap', 'smtp', 1)}:{c['SMTP_PORT']}")
         else:
-            line(bool(c.get("RESEND_API_KEY")), "RESEND_API_KEY is set (outbound is not tested without a send)")
+            key = {"resend": "RESEND_API_KEY", "sendgrid": "SENDGRID_API_KEY"}[c["MAIL_OUT"]]
+            line(bool(c.get(key)), f"{key} is set (outbound is not tested without a send)")
     except Exception as x:
         line(False, f"outbound {c['MAIL_OUT']}: {type(x).__name__}: {x}")
-    pi = c.get("PI") or shutil.which("pi") or os.path.join(HOME, ".local/bin/pi")
+    pi = pi_bin(c)
     line(os.path.exists(pi), f"pi at {pi}")
-    for name, model in [("MODEL", c.get("MODEL")), ("FALLBACK_MODEL", c.get("FALLBACK_MODEL"))] + sorted(aliases(c).items()):
-        if not model:
-            continue
-        env = {**os.environ, **read_env(AGENT_ENV)}
-        # claude-bridge (pi-claude-agent-sdk) runs on Pi's "anthropic" login; `auth check --model` cannot see that
-        what = ["--provider", "anthropic"] if model.startswith("claude-bridge/") else ["--model", model]
-        r = subprocess.run([pi, "auth", "check", *what], env=env, capture_output=True, text=True, timeout=120)
-        line(r.returncode == 0, f"{name} {model}: {(r.stdout or r.stderr).strip().splitlines()[-1] if (r.stdout or r.stderr).strip() else r.returncode}")
+    models = [("MODEL", c.get("MODEL")), ("FALLBACK_MODEL", c.get("FALLBACK_MODEL"))] + sorted(aliases(c).items())
+    if not c.get("MODEL"):
+        line(False, "MODEL is empty: run 'pi-my-last-email login', or mail /connect to the agent")
+    for name, model in models:
+        if model:
+            good, why = model_ready(c, model)
+            line(good, f"{name} {model}: {why[0]}")
     if "--turn" in argv:
         text, error, _ = run_pi(c, str(uuid.uuid4()), "Reply with one line: the model name you run on, and the word OK.", c.get("MODEL"))
         line(not error and "OK" in text, f"test turn: {error or text[:200]}")

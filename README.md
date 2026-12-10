@@ -1,4 +1,4 @@
-# sent-from-my-pi
+# pi-my-last-email
 
 A full [Pi](https://pi.dev) coding agent on your own Linux server that you talk to by email. You write to the agent's address. It replies "Accepted", does the task with a shell, your skills and your keys, and sends one report to the same thread. Each email thread is one Pi session, so a reply continues the work.
 
@@ -28,18 +28,18 @@ you (any mail client) --mail--> agent mailbox (IMAP, or Resend inbound)
 On a fresh Linux server (Ubuntu, Debian, Fedora, Alpine, Arch, openSUSE; x86_64 or arm64; 2 GB RAM is enough):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/getbeton/sent-from-my-pi/main/install.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/getbeton/pi-my-last-email/main/install.sh | sudo bash
 ```
 
 As root, the installer adds system packages and Node.js 24, makes the user `agent` with systemd linger, adds 4 GB swap when RAM is below 3 GB, installs Pi and a Python venv for that user, and starts the setup wizard. Without root it installs into your own `~/.local` and runs the same wizard.
 
-Options: `--user NAME`, `--ref REF`, `--repo URL`, `--no-setup`, `--pi-version V` (or `SFMP_USER`, `SFMP_REF`, `SFMP_REPO`, `SFMP_NO_SETUP=1`, `SFMP_PI_VERSION`). Run the installer again to repair or update.
+Options: `--user NAME`, `--ref REF`, `--repo URL`, `--no-setup`, `--pi-version V` (or `PMLE_USER`, `PMLE_REF`, `PMLE_REPO`, `PMLE_NO_SETUP=1`, `PMLE_PI_VERSION`). Run the installer again to repair or update.
 
 While the repository is private, clone it with your GitHub access and run `sudo bash install.sh --repo <your clone URL>` from the clone.
 
 ## Setup wizard
 
-`sent-from-my-pi setup` asks five things. Each answer goes to `~/.config/sent-from-my-pi/config.env` (mode 600):
+`pi-my-last-email setup` asks five things. Each answer goes to `~/.config/pi-my-last-email/config.env` (mode 600):
 
 1. The agent mailbox. Use a new mailbox that only the agent reads. Presets: gmail, fastmail, migadu, zoho, yandex, icloud, resend, other.
 2. Who may give tasks (your addresses) and where service notices go.
@@ -47,13 +47,13 @@ While the repository is private, clone it with your GitHub access and run `sudo 
 4. The model: a subscription sign-in through Pi, an API key, a Claude subscription, or "skip" when Pi already has a login.
 5. The service: a systemd user unit, then `check`, then an optional git sync timer.
 
-An agent (or a script) can run the wizard without a terminal. Set `SFMP_NONINTERACTIVE=1` and `SFMP_<KEY>` for each value, for example:
+An agent (or a script) can run the wizard without a terminal. Set `PMLE_NONINTERACTIVE=1` and `PMLE_<KEY>` for each value, for example:
 
 ```bash
-SFMP_NONINTERACTIVE=1 SFMP_AGENT_ADDRESS=pi@example.com SFMP_MAIL_PROVIDER=fastmail \
-SFMP_IMAP_PASSWORD=... SFMP_ALLOWED_SENDERS=me@example.com SFMP_LOGIN=b \
-SFMP_KEY_VAR=OPENROUTER_API_KEY SFMP_KEY_VALUE=sk-or-... SFMP_MODEL=openrouter/<id from pi --list-models> \
-sent-from-my-pi setup
+PMLE_NONINTERACTIVE=1 PMLE_AGENT_ADDRESS=pi@example.com PMLE_MAIL_PROVIDER=fastmail \
+PMLE_IMAP_PASSWORD=... PMLE_ALLOWED_SENDERS=me@example.com PMLE_LOGIN=b \
+PMLE_KEY_VAR=OPENROUTER_API_KEY PMLE_KEY_VALUE=sk-or-... PMLE_MODEL=openrouter/<id from pi --list-models> \
+pi-my-last-email setup
 ```
 
 `AGENTS.md` lists every value.
@@ -73,10 +73,10 @@ Senders on Microsoft 365 are supported: set `DKIM_REQUIRE_TO=0` (the wizard asks
 
 ## Model
 
-Pi decides what works. `sent-from-my-pi login` runs one of:
+Pi decides what works. `pi-my-last-email login` runs one of:
 
 - Subscription sign-in: `pi auth login <provider> --no-browser` (ChatGPT / Codex, GitHub Copilot, SuperGrok, Google AI Ultra, Kimi, Meta). Open the link on any computer and paste the code back.
-- API key: the key goes to `~/.config/sent-from-my-pi/agent.env` as the provider variable (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`, `GEMINI_API_KEY`, `XAI_API_KEY`, and the others in Pi's `docs/providers.md`).
+- API key: the key goes to `~/.config/pi-my-last-email/agent.env` as the provider variable (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`, `GEMINI_API_KEY`, `XAI_API_KEY`, and the others in Pi's `docs/providers.md`).
 - Claude Pro/Max: Claude Code plus the Pi package `pi-claude-agent-sdk`; model `claude-bridge/claude-opus-5-5`. Anthropic permits this for your own use only. Do not let other people use an agent that runs on your Claude subscription.
 
 `MODEL` is the default. `FALLBACK_MODEL` takes over when a turn stops on a usage limit. `MODEL_ALIASES="main=claude-bridge/claude-opus-5-5, grok=xai/grok-4.7"` lets a mail choose the model for its thread with a first line `/grok`.
@@ -84,19 +84,19 @@ Pi decides what works. `sent-from-my-pi login` runs one of:
 ## Use
 
 - Write to the agent address from an allowed address. A new thread is a new session. A reply continues the session.
-- Attachments go to `~/.local/share/sent-from-my-pi/inbox/<session>/`; the agent gets their paths.
+- Attachments go to `~/.local/share/pi-my-last-email/inbox/<session>/`; the agent gets their paths.
 - The agent attaches files to its report with lines `ATTACH: /absolute/path` (25 MB in total).
-- The agent starts a new mail to an allowed person with `sent-from-my-pi send --to ... --subject ... --body-file ...`. A reply to it opens a session.
-- From a shell on the server: `sent-from-my-pi inject <session> "text"` runs a turn in that thread and mails the report there.
-- Edit the agent's standing instructions in `~/.config/sent-from-my-pi/system-prompt.md`. Put your own context in `AGENTS.md` in the workspace.
+- The agent starts a new mail to an allowed person with `pi-my-last-email send --to ... --subject ... --body-file ...`. A reply to it opens a session.
+- From a shell on the server: `pi-my-last-email inject <session> "text"` runs a turn in that thread and mails the report there.
+- Edit the agent's standing instructions in `~/.config/pi-my-last-email/system-prompt.md`. Put your own context in `AGENTS.md` in the workspace.
 
 ## Move your setup to the server (export / import)
 
 Run this on your own machine (macOS or Linux; needs bash, tar, ssh and, for Pi settings, node):
 
 ```bash
-npx sent-from-my-pi export --to ubuntu@server --dry-run            # show what goes
-npx sent-from-my-pi export --to ubuntu@server \
+npx pi-my-last-email export --to ubuntu@server --dry-run            # show what goes
+npx pi-my-last-email export --to ubuntu@server \
   --secret ~/.config/gh/hosts.yml --secret ~/.secrets/openai.env \
   --agent-env ~/.secrets/agent-tools.env \
   --sync-repo git@github.com:me/notes.git=~/workspace \
@@ -107,16 +107,16 @@ What goes by default: `~/.pi/agent/{settings.json, models.json, AGENTS.md, exten
 
 What goes only when you name it: `--secret PATH` (each key file; mode 600 on the server), `--include PATH` (any other file or folder in your home), `--agent-env FILE` (KEY=value lines for the agent shell), `--repo URL[=PATH]` (cloned on the server), `--sync-repo URL[=PATH]` (cloned and added to the git sync), `--with-pi-auth` (your Pi `auth.json`).
 
-The export streams over SSH to `sudo -iu agent sent-from-my-pi import -`. Nothing is written to disk on the way. Use `--as NAME` for another agent user, or `--out file.tgz` to make a file. The import puts the files in the agent's home, changes the absolute paths of your machine in Pi's JSON files to the server's home, installs the Pi packages from `settings.json`, and lists the paths that still do not exist.
+The export streams over SSH to `sudo -iu agent pi-my-last-email import -`. Nothing is written to disk on the way. Use `--as NAME` for another agent user, or `--out file.tgz` to make a file. The import puts the files in the agent's home, changes the absolute paths of your machine in Pi's JSON files to the server's home, installs the Pi packages from `settings.json`, and lists the paths that still do not exist.
 
-Caution: when you copy `auth.json` with `--with-pi-auth`, the server and your machine share one refresh token. Some providers rotate refresh tokens, and then one of the two machines loses its login. A separate sign-in on the server (`sent-from-my-pi login`) is safer.
+Caution: when you copy `auth.json` with `--with-pi-auth`, the server and your machine share one refresh token. Some providers rotate refresh tokens, and then one of the two machines loses its login. A separate sign-in on the server (`pi-my-last-email login`) is safer.
 
 ## Git sync
 
-`SYNC_REPOS` is a list of repo folders. Every 15 minutes (systemd timer) `sent-from-my-pi sync` does this for each repo:
+`SYNC_REPOS` is a list of repo folders. Every 15 minutes (systemd timer) `pi-my-last-email sync` does this for each repo:
 
 1. Stage all changes. When `gitleaks` is installed, scan them; a finding stops the commit and sends a notice.
-2. Commit as `sent-from-my-pi <agent address>`.
+2. Commit as `pi-my-last-email <agent address>`.
 3. Fetch, rebase on the remote branch, push. A conflict stops the rebase and sends a notice; nothing is lost.
 
 The repo must be on a branch other than `main` or `master` (for example `agent`), unless `SYNC_ALLOW_MAIN=1`. Reason: a push to the main branch of a code repo can start CI or a deploy. On your own machine, `git pull` that branch, or run the same `sync` command from a timer.
@@ -138,25 +138,25 @@ The agent has a shell. Treat the server as the agent's machine, not yours.
 ## Operate
 
 ```bash
-sent-from-my-pi status | logs | start | stop | restart
-sent-from-my-pi check [--turn]       # config, mailbox login, SMTP login, model login; --turn runs one short turn
-sent-from-my-pi update               # git pull, venv upgrade, restart
-pi --session-dir ~/.local/share/sent-from-my-pi/sessions --session <id>    # open a thread's session in the Pi TUI
+pi-my-last-email status | logs | start | stop | restart
+pi-my-last-email check [--turn]       # config, mailbox login, SMTP login, model login; --turn runs one short turn
+pi-my-last-email update               # git pull, venv upgrade, restart
+pi --session-dir ~/.local/share/pi-my-last-email/sessions --session <id>    # open a thread's session in the Pi TUI
 ```
 
-No systemd (containers, WSL): `nohup sent-from-my-pi run >> ~/.local/state/sent-from-my-pi/run.log 2>&1 &`.
+No systemd (containers, WSL): `nohup pi-my-last-email run >> ~/.local/state/pi-my-last-email/run.log 2>&1 &`.
 
 A restart stops a running turn. The next start continues it in the same session with "check the real state, then continue", and sends a notice.
 
 | What | Where |
 |---|---|
-| Code | `~/.local/share/sent-from-my-pi/app` (`bridge/bridge.py`, `bin/sent-from-my-pi`) |
-| Config (mailbox, model, senders) | `~/.config/sent-from-my-pi/config.env` (600) |
-| Agent shell env (tool keys) | `~/.config/sent-from-my-pi/agent.env` (600) |
-| Agent instructions | `~/.config/sent-from-my-pi/system-prompt.md` |
-| Sessions, inbound attachments | `~/.local/share/sent-from-my-pi/{sessions,inbox}` |
-| State, log | `~/.local/state/sent-from-my-pi/{state.json,log/YYYY-MM.jsonl}` |
-| Units | `~/.config/systemd/user/sent-from-my-pi{.service,-sync.service,-sync.timer}` |
+| Code | `~/.local/share/pi-my-last-email/app` (`bridge/bridge.py`, `bin/pi-my-last-email`) |
+| Config (mailbox, model, senders) | `~/.config/pi-my-last-email/config.env` (600) |
+| Agent shell env (tool keys) | `~/.config/pi-my-last-email/agent.env` (600) |
+| Agent instructions | `~/.config/pi-my-last-email/system-prompt.md` |
+| Sessions, inbound attachments | `~/.local/share/pi-my-last-email/{sessions,inbox}` |
+| State, log | `~/.local/state/pi-my-last-email/{state.json,log/YYYY-MM.jsonl}` |
+| Units | `~/.config/systemd/user/pi-my-last-email{.service,-sync.service,-sync.timer}` |
 
 ## Config reference
 

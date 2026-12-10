@@ -1,5 +1,5 @@
 {
-  "name": "sent-from-my-pi",
+  "name": "pi-my-last-email",
   "version": "0.1.0",
   "private": true,
   "description": "A full Pi agent on your own Linux server that you talk to by email: one-command install, any IMAP/SMTP mailbox or Resend, any model Pi can use, DKIM-checked senders, export of your skills and keys, git sync.",
@@ -14,14 +14,14 @@
     "self-hosted"
   ],
   "license": "MIT",
-  "author": "Beton",
-  "homepage": "https://github.com/getbeton/sent-from-my-pi#readme",
+  "author": "PGS Scheben, Inc",
+  "homepage": "https://github.com/getbeton/pi-my-last-email#readme",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/getbeton/sent-from-my-pi.git"
+    "url": "git+https://github.com/getbeton/pi-my-last-email.git"
   },
   "bin": {
-    "sent-from-my-pi": "bin/sent-from-my-pi"
+    "pi-my-last-email": "bin/pi-my-last-email"
   },
   "files": [
     "bin/",

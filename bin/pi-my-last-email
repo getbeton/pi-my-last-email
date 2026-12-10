@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# sent-from-my-pi: operate the email agent on the server, and move your setup to it from your own machine.
+# pi-my-last-email: operate the email agent on the server, and move your setup to it from your own machine.
 # Server:  setup | login | check | start | stop | restart | status | logs | run | send | inject | sync | import | update
 # Laptop:  export --to user@host ...   (needs only bash, tar, ssh; works on macOS bash 3.2)
 # Keep this file bash-3.2 compatible: no associative arrays, no mapfile, no ${x,,}.
@@ -8,18 +8,18 @@ set -euo pipefail
 SELF=$0
 while [ -L "$SELF" ]; do L=$(readlink "$SELF"); case "$L" in /*) SELF=$L ;; *) SELF=$(dirname "$SELF")/$L ;; esac; done
 APP=$(cd "$(dirname "$SELF")/.." && pwd)
-CONF_DIR=${SFMP_CONFIG_DIR:-$HOME/.config/sent-from-my-pi}
+CONF_DIR=${PMLE_CONFIG_DIR:-$HOME/.config/pi-my-last-email}
 CONFIG=$CONF_DIR/config.env
 AGENT_ENV=$CONF_DIR/agent.env
-DATA=${SFMP_DATA_DIR:-$HOME/.local/share/sent-from-my-pi}
-STATE_DIR=${SFMP_STATE_DIR:-$HOME/.local/state/sent-from-my-pi}
+DATA=${PMLE_DATA_DIR:-$HOME/.local/share/pi-my-last-email}
+STATE_DIR=${PMLE_STATE_DIR:-$HOME/.local/state/pi-my-last-email}
 PY=$DATA/venv/bin/python
-UNIT=sent-from-my-pi
+UNIT=pi-my-last-email
 export PATH="$HOME/.local/bin:$PATH"
 
 say() { printf '%s\n' "$*"; }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
-tty_ok() { [ -z "${SFMP_NONINTERACTIVE:-}" ] && ( : <>/dev/tty ) 2>/dev/null; }
+tty_ok() { [ -z "${PMLE_NONINTERACTIVE:-}" ] && ( : <>/dev/tty ) 2>/dev/null; }
 
 # ---- config file helpers: KEY=value lines, no quoting, no shell expansion (the files are never sourced), mode 600.
 # A value may also be in one pair of matching quotes (hand edits); readers strip that pair only.
@@ -35,15 +35,15 @@ env_from() { # export each KEY=value line of a file (no eval)
   while IFS= read -r line; do case "$line" in [A-Za-z_]*=*) export "$line" ;; esac; done < "$1"
 }
 
-# ask KEY "Question" [default] [secret]: value from env SFMP_<KEY>, else the config, else the prompt.
+# ask KEY "Question" [default] [secret]: value from env PMLE_<KEY>, else the config, else the prompt.
 ask() {
   local key=$1 q=$2 def=${3:-} secret=${4:-} env_v cur v
-  env_v=$(eval "printf '%s' \"\${SFMP_$key:-}\"")
+  env_v=$(eval "printf '%s' \"\${PMLE_$key:-}\"")
   cur=$(conf_get "$key" "$CONFIG")
   [ -n "$env_v" ] && { conf_set "$key" "$env_v" "$CONFIG"; return 0; }
   [ -n "$cur" ] && def=$cur
   if ! tty_ok; then
-    [ -n "$def" ] || is_optional "$key" || die "$key is required (set SFMP_$key, or run setup in a terminal)"
+    [ -n "$def" ] || is_optional "$key" || die "$key is required (set PMLE_$key, or run setup in a terminal)"
     conf_set "$key" "$def" "$CONFIG"; return 0
   fi
   if [ -n "$secret" ]; then
@@ -58,7 +58,7 @@ ask() {
   conf_set "$key" "$v" "$CONFIG"
 }
 
-is_optional() { case "$1" in FALLBACK_MODEL|SYNC_REPOS) return 0 ;; *) return 1 ;; esac; }
+is_optional() { case "$1" in FALLBACK_MODEL|SYNC_REPOS|MODEL) return 0 ;; *) return 1 ;; esac; }
 
 yes_no() { # yes_no "Question" default(y|n) -> 0 for yes
   local a d=$2; tty_ok || { [ "$d" = y ]; return; }
@@ -70,7 +70,7 @@ user_bus() { # systemctl --user from su/sudo/ssh sessions
   if [ -z "${XDG_RUNTIME_DIR:-}" ] && [ -d "/run/user/$(id -u)" ]; then export XDG_RUNTIME_DIR=/run/user/$(id -u); fi
   if [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then export DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus; fi
 }
-has_systemd() { [ -z "${SFMP_NO_SYSTEMD:-}" ] || return 1; user_bus; command -v systemctl >/dev/null && systemctl --user show-environment >/dev/null 2>&1; }
+has_systemd() { [ -z "${PMLE_NO_SYSTEMD:-}" ] || return 1; user_bus; command -v systemctl >/dev/null && systemctl --user show-environment >/dev/null 2>&1; }
 
 # ---- setup wizard ----
 preset() { # mail presets: IMAP host/port, SMTP host/port, note
@@ -86,9 +86,9 @@ preset() { # mail presets: IMAP host/port, SMTP host/port, note
 }
 
 cmd_setup() {
-  [ "$(uname -s)" = Linux ] || die "setup runs on the Linux server. On your own machine use: sent-from-my-pi export --to user@host"
+  [ "$(uname -s)" = Linux ] || die "setup runs on the Linux server. On your own machine use: pi-my-last-email export --to user@host"
   mkdir -p "$CONF_DIR"; chmod 700 "$CONF_DIR"; touch "$CONFIG"; chmod 600 "$CONFIG"
-  say "sent-from-my-pi setup. Values go to $CONFIG (mode 600). Press Enter to keep a value in [brackets]."
+  say "pi-my-last-email setup. Values go to $CONFIG (mode 600). Press Enter to keep a value in [brackets]."
   say ""
   say "1/5 MAILBOX OF THE AGENT. Use a new mailbox that only the agent reads (not your own)."
   ask AGENT_ADDRESS "Agent email address (for example pi@yourdomain.com)"
@@ -112,21 +112,27 @@ cmd_setup() {
     fi
     ask IMAP_USER "Login name" "$(conf_get AGENT_ADDRESS "$CONFIG")"
     ask IMAP_PASSWORD "Password (app password)" "" secret
+    ask MAIL_OUT "Send replies through smtp (this mailbox) or sendgrid" "smtp"
+    if [ "$(conf_get MAIL_OUT "$CONFIG")" = sendgrid ]; then
+      say "SendGrid: the From domain must be authenticated in SendGrid (Settings -> Sender Authentication)."
+      ask SENDGRID_API_KEY "SendGrid API key (Mail Send permission)" "" secret
+      ask FROM_ADDRESS "From address for replies (Reply-To stays the agent address)" "$(conf_get AGENT_ADDRESS "$CONFIG")"
+    fi
   fi
   say ""
   say "2/5 WHO MAY GIVE TASKS. Only mail from these addresses with a valid DKIM signature runs the agent."
   ask ALLOWED_SENDERS "Your email addresses, separated by commas"
   ask ADMIN "Address for service notices" "$(conf_get ALLOWED_SENDERS "$CONFIG" | tr ',' '\n' | head -1 | tr -d ' ')"
-  if [ -z "${SFMP_DKIM_REQUIRE_TO:-}" ] && yes_no "Do you send from Microsoft 365 / Outlook? (Its DKIM does not sign the To header.)" n; then
+  if [ -z "${PMLE_DKIM_REQUIRE_TO:-}" ] && yes_no "Do you send from Microsoft 365 / Outlook? (Its DKIM does not sign the To header.)" n; then
     conf_set DKIM_REQUIRE_TO 0 "$CONFIG"
-  elif [ -n "${SFMP_DKIM_REQUIRE_TO:-}" ]; then conf_set DKIM_REQUIRE_TO "$SFMP_DKIM_REQUIRE_TO" "$CONFIG"
+  elif [ -n "${PMLE_DKIM_REQUIRE_TO:-}" ]; then conf_set DKIM_REQUIRE_TO "$PMLE_DKIM_REQUIRE_TO" "$CONFIG"
   fi
   say ""
   say "3/5 WORKSPACE. The agent works in this folder. It can be a git repo (see 'sync')."
   ask WORKSPACE "Workspace folder" "$HOME/workspace"
   local ws; ws=$(conf_get WORKSPACE "$CONFIG"); ws=${ws/#\~/$HOME}; conf_set WORKSPACE "$ws" "$CONFIG"; mkdir -p "$ws"
   if [ ! -d "$ws/.git" ] && [ -z "$(ls -A "$ws" 2>/dev/null)" ]; then
-    local url=${SFMP_WORKSPACE_REPO:-}
+    local url=${PMLE_WORKSPACE_REPO:-}
     if [ -z "$url" ] && tty_ok; then printf 'Git URL to clone into the workspace (Enter to skip): ' >/dev/tty; IFS= read -r url </dev/tty; fi
     [ -z "$url" ] || git clone "$url" "$ws" || say "warning: clone failed. Set up git access (see README, GIT ACCESS) and clone by hand."
   fi
@@ -134,22 +140,23 @@ cmd_setup() {
   say ""
   say "4/5 MODEL. Pi runs the agent. Any model that Pi can use works: a subscription sign-in or an API key."
   cmd_login_menu
-  # other settings (README, CONFIG): taken from SFMP_<KEY> when set, for an agent that runs setup without a terminal
+  # other settings (README, CONFIG): taken from PMLE_<KEY> when set, for an agent that runs setup without a terminal
   local k v
   for k in IMAP_TLS IMAP_FOLDER SMTP_TLS SMTP_USER SMTP_PASSWORD EXTRA_AGENT_ADDRESSES DKIM_SELECTORS MODEL_ALIASES \
+           MAIL_IN MAIL_OUT SENDGRID_API_KEY FROM_ADDRESS INBOUND_DB_URL INBOUND_TABLE PEOPLE NOTIFY_EACH SESSIONS_DIR INBOX_DIR \
            TELEGRAM_BOT_TOKEN TELEGRAM_CHAT_ID SIGNATURE POLL WORKERS TURN_HOURS MAX_AGE_HOURS EXTRA_PATH SYNC_REPOS SYNC_ALLOW_MAIN; do
-    v=SFMP_$k; [ -z "${!v:-}" ] || conf_set "$k" "${!v}" "$CONFIG"
+    v=PMLE_$k; [ -z "${!v:-}" ] || conf_set "$k" "${!v}" "$CONFIG"
   done
   say ""
   say "5/5 SERVICE"
   [ -f "$CONF_DIR/system-prompt.md" ] || cp "$APP/bridge/system-prompt.md" "$CONF_DIR/system-prompt.md"
   touch "$AGENT_ENV"; chmod 600 "$AGENT_ENV"
   say "The agent instructions are in $CONF_DIR/system-prompt.md. Edit them when you want."
-  "$PY" "$APP/bridge/bridge.py" check || say "Fix the FAIL lines above, then run: sent-from-my-pi check"
+  "$PY" "$APP/bridge/bridge.py" check || say "Fix the FAIL lines above, then run: pi-my-last-email check"
   if has_systemd; then
     install_units; systemctl --user enable --now "$UNIT" >/dev/null; say "Service started: systemctl --user status $UNIT"
   else
-    say "No systemd user session here. Start the agent with: nohup sent-from-my-pi run >> $STATE_DIR/run.log 2>&1 &"
+    say "No systemd user session here. Start the agent with: nohup pi-my-last-email run >> $STATE_DIR/run.log 2>&1 &"
   fi
   if [ -n "$(conf_get SYNC_REPOS "$CONFIG")" ] || yes_no "Commit and push the workspace to git every 15 minutes (sync)?" n; then
     [ -n "$(conf_get SYNC_REPOS "$CONFIG")" ] || conf_set SYNC_REPOS "$ws" "$CONFIG"
@@ -158,7 +165,7 @@ cmd_setup() {
   say ""
   say "Done. Send an email from $(conf_get ALLOWED_SENDERS "$CONFIG" | cut -d, -f1) to $(conf_get AGENT_ADDRESS "$CONFIG")."
   say "To bring your skills, Pi settings and keys from your own machine, run there:"
-  say "  sent-from-my-pi export --to <your-ssh-login>@$(hostname -f 2>/dev/null || hostname) --as $(id -un) --dry-run"
+  say "  pi-my-last-email export --to <your-ssh-login>@$(hostname -f 2>/dev/null || hostname) --as $(id -un) --dry-run"
 }
 
 trust_dir() { # pi project trust for the workspace (print mode cannot ask)
@@ -167,24 +174,26 @@ trust_dir() { # pi project trust for the workspace (print mode cannot ask)
 }
 
 cmd_login_menu() {
-  local how=${SFMP_LOGIN:-}
+  local how=${PMLE_LOGIN:-}
   if [ -z "$how" ] && tty_ok; then
     say "  a) subscription sign-in through Pi (ChatGPT/Codex, GitHub Copilot, SuperGrok, Google AI Ultra, Kimi, ...)"
     say "  b) API key (OpenAI, Anthropic, OpenRouter, Gemini, xAI, DeepSeek, ...)"
     say "  c) Claude subscription (Pro/Max) through Claude Code (package pi-claude-agent-sdk)"
     say "  d) skip: Pi already has a login here (for example auth.json from 'export --with-pi-auth')"
-    printf 'Choose a, b, c or d [d]: ' >/dev/tty; IFS= read -r how </dev/tty
+    say "  e) later, by mail: send /connect to the agent address after the setup"
+    printf 'Choose a, b, c, d or e [e]: ' >/dev/tty; IFS= read -r how </dev/tty
   fi
-  case "${how:-d}" in
-    a) local prov=${SFMP_PROVIDER:-}
+  case "${how:-e}" in
+    a) local prov=${PMLE_PROVIDER:-}
        [ -n "$prov" ] || { printf 'Provider id (openai-codex, openai, github-copilot, xai, google-ai-ultra, kimi-coding, meta): ' >/dev/tty; IFS= read -r prov </dev/tty; }
        pi auth login "$prov" --no-browser ;;
-    b) local var=${SFMP_KEY_VAR:-} key=${SFMP_KEY_VALUE:-}
+    b) local var=${PMLE_KEY_VAR:-} key=${PMLE_KEY_VALUE:-}
        [ -n "$var" ] || { printf 'Variable name (OPENAI_API_KEY, ANTHROPIC_API_KEY, OPENROUTER_API_KEY, GEMINI_API_KEY, XAI_API_KEY, ...): ' >/dev/tty; IFS= read -r var </dev/tty; }
        [ -n "$key" ] || { printf 'Key: ' >/dev/tty; IFS= read -rs key </dev/tty; printf '\n' >/dev/tty; }
        conf_set "$var" "$key" "$AGENT_ENV" ;;
     c) setup_claude ;;
     d) : ;;
+    e) say "After the setup, mail /connect to $(conf_get AGENT_ADDRESS "$CONFIG"). The agent answers with the providers and a sign-in link."; return 0 ;;
     *) die "unknown choice $how" ;;
   esac
   say "Models that Pi can use now (first 40):"
@@ -209,7 +218,7 @@ install_units() {
   local d=$HOME/.config/systemd/user; mkdir -p "$d"
   cat > "$d/$UNIT.service" <<EOF
 [Unit]
-Description=sent-from-my-pi: Pi email agent (one Pi session per email thread)
+Description=pi-my-last-email: Pi email agent (one Pi session per email thread)
 After=network-online.target
 Wants=network-online.target
 
@@ -219,23 +228,23 @@ Restart=always
 RestartSec=15
 # A stop also stops a running Pi turn; the next start continues it in the same session.
 KillMode=control-group
-MemoryMax=${SFMP_MEMORY_MAX:-75%}
+MemoryMax=${PMLE_MEMORY_MAX:-75%}
 
 [Install]
 WantedBy=default.target
 EOF
   cat > "$d/$UNIT-sync.service" <<EOF
 [Unit]
-Description=sent-from-my-pi: commit and push the agent's git repos
+Description=pi-my-last-email: commit and push the agent's git repos
 
 [Service]
 Type=oneshot
 Environment=PATH=$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin
-ExecStart=$APP/bin/sent-from-my-pi sync
+ExecStart=$APP/bin/pi-my-last-email sync
 EOF
   cat > "$d/$UNIT-sync.timer" <<EOF
 [Unit]
-Description=sent-from-my-pi: git sync every 15 minutes
+Description=pi-my-last-email: git sync every 15 minutes
 
 [Timer]
 OnCalendar=*:0/15
@@ -265,7 +274,7 @@ cmd_sync() {
           git reset -q; note "sync $r: gitleaks blocked the commit, nothing pushed. $(echo "$out" | grep -E 'File:|RuleID:' | head -6 | tr '\n' ' ')"; exit 1
         fi
         n=$(git diff --cached --name-only | wc -l | tr -d ' ')
-        git -c user.name="${GIT_AUTHOR_NAME:-sent-from-my-pi}" -c user.email="${GIT_AUTHOR_EMAIL:-$(conf_get AGENT_ADDRESS "$CONFIG")}" \
+        git -c user.name="${GIT_AUTHOR_NAME:-pi-my-last-email}" -c user.email="${GIT_AUTHOR_EMAIL:-$(conf_get AGENT_ADDRESS "$CONFIG")}" \
           commit -q --no-verify -m "auto: $(hostname -s) $(date -u +'%F %H:%M') UTC ($n files)"
       fi
       git fetch -q origin "$br" 2>/dev/null || { git ls-remote --exit-code origin "refs/heads/$br" >/dev/null 2>&1 && { note "sync $r: fetch failed"; exit 1; }; }
@@ -328,24 +337,24 @@ for (const p of out) if (fs.existsSync(p)) console.log(p);')"
   printf '%s\n' "$secrets" | sed "s#^~/##; s#^$HOME/##" | grep -v '^$' | sort -u > "$tmp/secrets"
   if grep -q '^/' "$tmp/items" "$tmp/secrets"; then die "only paths inside $HOME can be exported: $(grep -h '^/' "$tmp/items" "$tmp/secrets" | head -3 | tr '\n' ' ')"; fi
   while read -r s; do [ -e "$s" ] || die "secret file not found: ~/$s"; done < "$tmp/secrets"
-  mkdir -p "$tmp/.sent-from-my-pi-import"
-  { echo "OLD_HOME=$HOME"; printf '%s\n' "$repos" | grep -v '^$' | sed 's/^/REPO /' || true; } > "$tmp/.sent-from-my-pi-import/manifest"
-  cp "$tmp/secrets" "$tmp/.sent-from-my-pi-import/secrets"
-  for s in $envs; do s=${s/#\~/$HOME}; cat "$s" >> "$tmp/.sent-from-my-pi-import/agent.env"; done
+  mkdir -p "$tmp/.pi-my-last-email-import"
+  { echo "OLD_HOME=$HOME"; printf '%s\n' "$repos" | grep -v '^$' | sed 's/^/REPO /' || true; } > "$tmp/.pi-my-last-email-import/manifest"
+  cp "$tmp/secrets" "$tmp/.pi-my-last-email-import/secrets"
+  for s in $envs; do s=${s/#\~/$HOME}; cat "$s" >> "$tmp/.pi-my-last-email-import/agent.env"; done
   say "EXPORT from $HOME"
   say "Files and folders (symlinks resolved; .git, node_modules, __pycache__ left out):"; sed 's/^/  ~\//' "$tmp/items"
   say "Secret files (mode 600 on the server):"; [ -s "$tmp/secrets" ] && sed 's/^/  ~\//' "$tmp/secrets" || say "  (none: add --secret ~/path for each key file)"
-  [ -s "$tmp/.sent-from-my-pi-import/agent.env" ] && say "Agent env lines: $(grep -c = "$tmp/.sent-from-my-pi-import/agent.env") (from --agent-env)"
+  [ -s "$tmp/.pi-my-last-email-import/agent.env" ] && say "Agent env lines: $(grep -c = "$tmp/.pi-my-last-email-import/agent.env") (from --agent-env)"
   [ -z "$repos" ] || { say "Git repos to clone on the server:"; printf '%s\n' "$repos" | grep -v '^$' | sed 's/^/  /'; }
   [ $dry = 1 ] && return 0
   if [ -t 0 ]; then printf 'Send this to %s? [y/N]: ' "${to:-$out}"; read -r s; case "$s" in y|Y|yes) ;; *) die "stopped" ;; esac; fi
   cat "$tmp/items" "$tmp/secrets" | sort -u > "$tmp/all"
   pack() { tar -czhf - --exclude=.git --exclude=node_modules --exclude=__pycache__ --exclude=.DS_Store \
-             -C "$tmp" .sent-from-my-pi-import -C "$HOME" -T "$tmp/all"; }
+             -C "$tmp" .pi-my-last-email-import -C "$HOME" -T "$tmp/all"; }
   if [ -n "$out" ]; then
-    ( umask 077; pack > "$out" ); say "Wrote $out. Copy it to the server, then run there: sent-from-my-pi import $out"
+    ( umask 077; pack > "$out" ); say "Wrote $out. Copy it to the server, then run there: pi-my-last-email import $out"
   else
-    local remote='.local/bin/sent-from-my-pi import -'
+    local remote='.local/bin/pi-my-last-email import -'
     case "$to" in "$as"@*) ;; *) remote="sudo -iu $as $remote" ;; esac
     pack | ssh "$to" "$remote"
   fi
@@ -355,9 +364,9 @@ cmd_import() {
   local src=${1:--} old line kind url path f
   tmp=$(mktemp -d); trap 'rm -rf "$tmp" "$tmp.meta"' EXIT; chmod 700 "$tmp"
   if [ "$src" = - ]; then tar -xzf - -C "$tmp"; else tar -xzf "$src" -C "$tmp"; fi
-  [ -f "$tmp/.sent-from-my-pi-import/manifest" ] || die "not a sent-from-my-pi export"
-  old=$(sed -n 's/^OLD_HOME=//p' "$tmp/.sent-from-my-pi-import/manifest")
-  mv "$tmp/.sent-from-my-pi-import" "$tmp.meta"
+  [ -f "$tmp/.pi-my-last-email-import/manifest" ] || die "not a pi-my-last-email export"
+  old=$(sed -n 's/^OLD_HOME=//p' "$tmp/.pi-my-last-email-import/manifest")
+  mv "$tmp/.pi-my-last-email-import" "$tmp.meta"
   # keep the server's own login when the export has none
   ( cd "$tmp" && cp -a . "$HOME/" )
   while read -r f; do [ -n "$f" ] && [ -e "$HOME/$f" ] && chmod -R go-rwx "$HOME/$f"; done < "$tmp.meta/secrets"
@@ -392,7 +401,7 @@ if (miss.size) { console.log("Paths in Pi config that do not exist on this serve
 
 # ---- service ----
 cmd_service() {
-  has_systemd || die "no systemd user session. Use: sent-from-my-pi run"
+  has_systemd || die "no systemd user session. Use: pi-my-last-email run"
   case "$1" in
     logs) journalctl --user -u "$UNIT" -n "${2:-100}" -f ;;
     status) systemctl --user --no-pager status "$UNIT" | head -12; systemctl --user --no-pager list-timers "$UNIT-sync.timer" 2>/dev/null | head -3 ;;
@@ -409,7 +418,7 @@ cmd_update() {
 
 usage() {
   cat <<EOF
-sent-from-my-pi: a Pi agent that you talk to by email.
+pi-my-last-email: a Pi agent that you talk to by email.
 
 On the server:
   setup                 the wizard: mailbox, allowed senders, workspace, model, service
