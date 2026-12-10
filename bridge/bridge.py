@@ -113,7 +113,7 @@ def aliases(c):
 
 
 def people(c):
-    """PEOPLE="Vlad=v@example.com, Eitan=e@example.com" -> {"v@example.com": "Vlad", ...} (names in the prompt)"""
+    """PEOPLE="Ann=ann@example.com, Bob=bob@example.com" -> {"ann@example.com": "Ann", ...} (names in the prompt)"""
     return {a.strip().lower(): n.strip() for n, a in (p.split("=", 1) for p in c.get("PEOPLE", "").split(",") if "=" in p)}
 
 

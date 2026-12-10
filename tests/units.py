@@ -79,9 +79,9 @@ check("Resend endpoint and default MAIL_OUT", url == "https://api.resend.com/ema
 check("Resend: no Message-ID header", "Message-ID" not in body["headers"] and body["headers"]["In-Reply-To"] == "<m1@example.com>")
 
 # PEOPLE and aliases
-config(AGENT_ADDRESS="a@example.com", PEOPLE="Vlad=V@example.com, Eitan = e@example.com", MODEL_ALIASES="main=x/a, grok=xai/grok")
+config(AGENT_ADDRESS="a@example.com", PEOPLE="Ann=Ann@example.com, Bob = bob@example.com", MODEL_ALIASES="main=x/a, grok=xai/grok")
 c = bridge.cfg()
-check("PEOPLE map", bridge.people(c) == {"v@example.com": "Vlad", "e@example.com": "Eitan"}, bridge.people(c))
+check("PEOPLE map", bridge.people(c) == {"ann@example.com": "Ann", "bob@example.com": "Bob"}, bridge.people(c))
 check("MODEL_ALIASES map", bridge.aliases(c) == {"main": "x/a", "grok": "xai/grok"})
 check("secret shapes hidden", bridge.clean("key sk-abc123456789012345 ok") == "key [hidden] ok")
 
