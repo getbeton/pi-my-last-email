@@ -432,6 +432,8 @@ On the server:
   import [FILE|-]       unpack an export from your machine
   update                git pull this tool, upgrade the venv, restart
 
+By mail to the agent (first line): /connect [provider] [key], /models, /model provider/id, /<alias>
+
 On your own machine:
   export --to user@host [--secret ~/path]... [--include ~/path]... [--repo URL[=path]]...
          [--sync-repo URL[=path]]... [--agent-env ~/file.env]... [--with-pi-auth] [--as agent] [--out file] [--dry-run]

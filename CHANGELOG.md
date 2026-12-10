@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.2.0] - 2026-12-10
+
+- Name: pi-my-last-email (was sent-from-my-pi). CLI `pi-my-last-email`, env prefix `PMLE_`, folders `~/.config/pi-my-last-email` and so on. Replies still end with "Sent from my Pi".
+- `/connect [provider] [key]` by mail for every provider of `pi auth login`: device codes, sign-in links with a code reply, API keys, and `/connect claude` (Claude Code + pi-claude-agent-sdk). Mails with a key or a code are deleted from the IMAP mailbox. `/models`, `/model provider/id`.
+- SendGrid as the sender (`MAIL_OUT=sendgrid`), `FROM_ADDRESS` with Reply-To to the agent address.
+- `MAIL_IN=postgres` and `contrib/sendgrid-inbound-parse` (SendGrid Inbound Parse -> webhook -> table).
+- `!command` config values (keys stay in a vault), `PEOPLE`, `NOTIFY_EACH`, `SESSIONS_DIR`, `INBOX_DIR`; the fallback goes back to `MODEL` when a thread already runs on `FALLBACK_MODEL`.
+- Setup: "e) later, by mail" is the default model step; SendGrid questions.
+- README in the getbeton format (header, Ask AI row, badges), SECURITY.md, license holder PGS Scheben, Inc.
+- Tests: e2e 34 checks (with real `pi auth login` flows), units 21 checks (SendGrid, Resend, Postgres).
+
 ## [0.1.0] - 2026-12-10
 
 First private preview.

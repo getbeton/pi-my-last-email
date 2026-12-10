@@ -12,7 +12,7 @@ The package holds an installer, a mail bridge and a CLI. The full guide for an i
 1. Ask the human for: SSH `user@host` (with sudo), the agent mailbox address and app password, the allowed sender addresses, the model (subscription or API key), and the list of key files and repos to move. Ask in one message.
 2. Install on the server:
    `ssh user@host 'curl -fsSL https://raw.githubusercontent.com/getbeton/pi-my-last-email/main/install.sh | sudo PMLE_NO_SETUP=1 bash'`
-3. Run the setup without a terminal as the agent user, with `PMLE_NONINTERACTIVE=1` and `PMLE_*` values (AGENTS.md, step 3). A subscription sign-in needs the human: give them `sudo -iu agent .local/bin/pi-my-last-email login`.
+3. Run the setup without a terminal as the agent user, with `PMLE_NONINTERACTIVE=1` and `PMLE_*` values (AGENTS.md, step 3). Leave the model to the human: they mail `/connect` to the agent and follow the link.
 4. On this machine: `pi-my-last-email export --to user@host --dry-run`, show the list to the human, then the same command without `--dry-run`.
 5. Verify: `check --turn`, `status`, one real mail from the human, `logs`.
 
@@ -22,7 +22,8 @@ The package holds an installer, a mail bridge and a CLI. The full guide for an i
 - `dropped ... no valid DKIM signature ... over From and To`: the sender's provider does not sign To (Microsoft 365). Set `DKIM_REQUIRE_TO=0` in `~/.config/pi-my-last-email/config.env`.
 - `sender not in ALLOWED_SENDERS`: add the address there (no restart).
 - No `request` event at all: the mail did not reach the mailbox, or it went to spam (IMAP reads only `IMAP_FOLDER`, default INBOX).
-- Model errors: `pi-my-last-email check` shows `not_ready` for a model without a login.
+- Model errors: `pi-my-last-email check` shows `not_ready` for a model without a login. The human mails `/connect <provider>`, then `/model <provider/model>`.
+- "The agent has no model yet": MODEL is empty. Same fix.
 
 ## Rules
 
