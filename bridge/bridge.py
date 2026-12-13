@@ -34,7 +34,7 @@ import argparse, base64, concurrent.futures, email, email.policy, fcntl, html, i
 from email.message import EmailMessage
 from email.utils import formataddr, formatdate, getaddresses, make_msgid, parsedate_to_datetime
 
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 HOME = os.path.expanduser("~")
 HERE = os.path.dirname(os.path.realpath(__file__))
 CONF_DIR = os.environ.get("PMLE_CONFIG_DIR", os.path.join(HOME, ".config/pi-my-last-email"))
@@ -91,7 +91,7 @@ def cfg():
     for k, v in {"POLL": "30", "WORKERS": "2", "TURN_HOURS": "4", "MAX_AGE_HOURS": "72", "DKIM_REQUIRE_TO": "1",
                  "IMAP_PORT": "993", "IMAP_FOLDER": "INBOX", "SMTP_PORT": "465", "INBOUND_TABLE": "inbound"}.items():
         c.setdefault(k, v)
-    c.setdefault("SIGNATURE", "-- \nSent from my Pi")
+    c.setdefault("SIGNATURE", "-- \nSent from my Pi\nhttps://github.com/getbeton/pi-my-last-email")
     c.setdefault("SESSIONS_DIR", os.path.join(DATA, "sessions"))
     c.setdefault("INBOX_DIR", os.path.join(DATA, "inbox"))
     c["AGENT_ADDRESS"] = c.get("AGENT_ADDRESS", "").lower()

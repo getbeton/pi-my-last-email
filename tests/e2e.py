@@ -111,7 +111,7 @@ def main():
         check("ack is an auto-reply in the thread", ack["In-Reply-To"] == mid and ack["Auto-Submitted"] == "auto-replied")
         check("report replies in the thread", rep["In-Reply-To"] == mid and rep["Subject"] == "Re: Task" and rep["To"] == OWNER)
         body = rep.get_body().get_content()
-        check("report holds the Pi answer + signature", "[fake Pi]" in body and "Please list the files." in body and "Sent from my Pi" in body)
+        check("report holds the Pi answer + signature", "[fake Pi]" in body and "Please list the files." in body and "Sent from my Pi\nhttps://github.com/getbeton/pi-my-last-email" in body.replace("\r\n", "\n"))
         sid = next(e["session"] for e in events() if e["event"] == "request")
         # 2. reply in the thread -> same session, quote removed, model alias
         raw2, mid2 = mail(OWNER, subject="Re: Task", body=f"/fast Now count them.\n\nOn Mon, someone wrote:\n> old text",

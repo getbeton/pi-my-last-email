@@ -61,7 +61,7 @@ check("From is FROM_ADDRESS", body["from"] == {"email": "agent@example.com", "na
 check("Reply-To is the agent address", body["reply_to"]["email"] == "agent@in.example.com")
 check("Message-ID set and returned", body["headers"]["Message-ID"] == mid and mid.endswith("@example.com>"))
 check("threading headers", body["headers"]["In-Reply-To"] == "<m1@example.com>" and body["headers"]["References"] == "<m0@example.com> <m1@example.com>")
-check("signature added", body["content"][0]["value"].endswith("Sent from my Pi"))
+check("signature added with the repo link", body["content"][0]["value"].endswith("Sent from my Pi\nhttps://github.com/getbeton/pi-my-last-email"))
 check("attachment base64", body["attachments"][0]["filename"] == "a.txt" and body["attachments"][0]["content"] == "aGVsbG8=")
 check("tracking off", body["tracking_settings"]["click_tracking"]["enable"] is False and body["tracking_settings"]["open_tracking"]["enable"] is False)
 check("cc kept", body["personalizations"][0]["cc"] == [{"email": "x@example.com"}])

@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.2.1] - 2026-12-13
+
+- The default signature has a link to the repo: "-- / Sent from my Pi / https://github.com/getbeton/pi-my-last-email". A forwarded report shows where the agent comes from. `SIGNATURE` in config.env still replaces it; empty = no signature.
+
 ## [0.2.0] - 2026-12-10
 
 - Name: pi-my-last-email (was sent-from-my-pi). CLI `pi-my-last-email`, env prefix `PMLE_`, folders `~/.config/pi-my-last-email` and so on. Replies still end with "Sent from my Pi".
