@@ -36,7 +36,7 @@
 
 ---
 
-You write an email. Your agent replies "Accepted", works on the task with a shell, your skills and your keys, and sends one report to the same thread. Reply to continue: each thread is one Pi session. Every report ends with "Sent from my Pi" and a link to this repo, so a forwarded report shows where the agent comes from.
+You write an email. Your agent replies "Accepted", works on the task with a shell, your skills and your keys, and sends one report to the same thread. Reply to continue: each thread is one Pi session. Every report and every "Accepted" reply ends with "Sent from pi-my-last-email <https://github.com/getbeton/pi-my-last-email>", so a forwarded mail shows where the agent comes from.
 
 ```text
 From: you@example.com                    To: pi@example.com
@@ -51,8 +51,7 @@ Signups: 412 last week, 371 the week before (+11%). The jump is on Tuesday (laun
 Chart attached. Query saved to reports/2026-12-07-signups.sql (commit 3f2a91c).
 
 --
-Sent from my Pi
-https://github.com/getbeton/pi-my-last-email
+Sent from pi-my-last-email <https://github.com/getbeton/pi-my-last-email>
 ```
 
 > [!IMPORTANT]
@@ -233,7 +232,7 @@ No systemd (containers, WSL): `nohup pi-my-last-email run >> ~/.local/state/pi-m
 | `MODEL`, `FALLBACK_MODEL`, `MODEL_ALIASES` | | Pi model ids |
 | `PI`, `EXTRA_PATH` | `pi` on PATH | |
 | `POLL`, `WORKERS`, `TURN_HOURS` | 30, 2, 4 | Seconds between polls; threads at a time; hours per turn |
-| `SIGNATURE` | `-- \nSent from my Pi\nhttps://github.com/getbeton/pi-my-last-email` | Empty = no signature |
+| `SIGNATURE` | `-- \nSent from pi-my-last-email <https://github.com/getbeton/pi-my-last-email>` | On reports and the "Accepted" reply. Empty = no signature |
 | `SYNC_REPOS`, `SYNC_ALLOW_MAIN` | | Git sync: comma-separated repo folders |
 
 </details>

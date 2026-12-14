@@ -1,8 +1,14 @@
 # Changelog
 
-## [0.2.1] - 2026-12-13
+## [0.2.2] - 2026-12-14
 
-- The default signature has a link to the repo: "-- / Sent from my Pi / https://github.com/getbeton/pi-my-last-email". A forwarded report shows where the agent comes from. `SIGNATURE` in config.env still replaces it; empty = no signature.
+- The default signature is "-- " + "Sent from pi-my-last-email <https://github.com/getbeton/pi-my-last-email>". The "Accepted" reply carries it too (other auto mail does not). `SIGNATURE` in config.env still replaces it; empty = no signature.
+- New header image with the new signature.
+- Publish workflow: an optional `NPM_TOKEN` repo secret for the first npm publish; later releases use trusted publishing.
+
+## [0.2.1] - 2026-12-13 (not published to npm)
+
+- The default signature has a link to the repo: "-- / Sent from my Pi / https://github.com/getbeton/pi-my-last-email".
 
 ## [0.2.0] - 2026-12-10
 

@@ -61,13 +61,16 @@ check("From is FROM_ADDRESS", body["from"] == {"email": "agent@example.com", "na
 check("Reply-To is the agent address", body["reply_to"]["email"] == "agent@in.example.com")
 check("Message-ID set and returned", body["headers"]["Message-ID"] == mid and mid.endswith("@example.com>"))
 check("threading headers", body["headers"]["In-Reply-To"] == "<m1@example.com>" and body["headers"]["References"] == "<m0@example.com> <m1@example.com>")
-check("signature added with the repo link", body["content"][0]["value"].endswith("Sent from my Pi\nhttps://github.com/getbeton/pi-my-last-email"))
+check("signature added with the repo link", body["content"][0]["value"].endswith("\n\n-- \nSent from pi-my-last-email <https://github.com/getbeton/pi-my-last-email>"))
 check("attachment base64", body["attachments"][0]["filename"] == "a.txt" and body["attachments"][0]["content"] == "aGVsbG8=")
 check("tracking off", body["tracking_settings"]["click_tracking"]["enable"] is False and body["tracking_settings"]["open_tracking"]["enable"] is False)
 check("cc kept", body["personalizations"][0]["cc"] == [{"email": "x@example.com"}])
 bridge.send_mail(c, ["boss@example.com"], "notice", "text", auto=True)
 _, _, body = sent[-1]
-check("auto mail: Auto-Submitted, no signature", body["headers"]["Auto-Submitted"] == "auto-replied" and "Sent from my Pi" not in body["content"][0]["value"])
+check("auto mail: Auto-Submitted, no signature", body["headers"]["Auto-Submitted"] == "auto-replied" and "Sent from" not in body["content"][0]["value"])
+bridge.send_mail(c, ["boss@example.com"], "Re: Task", "Accepted.", auto=True, sign=True)
+_, _, body = sent[-1]
+check("Accepted reply: Auto-Submitted and signature", body["headers"]["Auto-Submitted"] == "auto-replied" and body["content"][0]["value"].endswith("Sent from pi-my-last-email <https://github.com/getbeton/pi-my-last-email>"))
 check("agent addresses include FROM_ADDRESS", bridge.agent_addresses(c) == {"agent@in.example.com", "agent@example.com"})
 
 # Resend: no custom Message-ID, Reply-To when FROM differs

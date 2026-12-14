@@ -2,6 +2,8 @@ name: publish
 # On a version tag: publish to npm with provenance through npm trusted publishing (OIDC, no token in GitHub).
 # One-time setup on npmjs.com: package pi-my-last-email -> Settings -> Trusted publishing -> GitHub Actions,
 # repository getbeton/pi-my-last-email, workflow publish.yml.
+# First publish only (npm has no package to attach a trusted publisher to yet): a repo secret NPM_TOKEN
+# (granular token, packages read and write, bypass 2FA). Delete the secret after trusted publishing is set.
 on:
   push: { tags: ["v*"] }
 permissions: { contents: read, id-token: write }
@@ -16,4 +18,7 @@ jobs:
       - run: npm install -g npm@latest   # trusted publishing needs npm 11.5.1+
       - run: test "$(node -p 'require("./package.json").private || false')" = false
       - run: test "v$(node -p 'require("./package.json").version')" = "$GITHUB_REF_NAME"
+      - name: npm token for the first publish (optional)
+        env: { NPM_TOKEN: "${{ secrets.NPM_TOKEN }}" }
+        run: if [ -n "$NPM_TOKEN" ]; then printf '//registry.npmjs.org/:_authToken=%s\n' "$NPM_TOKEN" > ~/.npmrc; fi
       - run: npm publish --provenance --access public

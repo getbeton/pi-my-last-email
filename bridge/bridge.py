@@ -34,7 +34,7 @@ import argparse, base64, concurrent.futures, email, email.policy, fcntl, html, i
 from email.message import EmailMessage
 from email.utils import formataddr, formatdate, getaddresses, make_msgid, parsedate_to_datetime
 
-VERSION = "0.2.1"
+VERSION = "0.2.2"
 HOME = os.path.expanduser("~")
 HERE = os.path.dirname(os.path.realpath(__file__))
 CONF_DIR = os.environ.get("PMLE_CONFIG_DIR", os.path.join(HOME, ".config/pi-my-last-email"))
@@ -91,7 +91,7 @@ def cfg():
     for k, v in {"POLL": "30", "WORKERS": "2", "TURN_HOURS": "4", "MAX_AGE_HOURS": "72", "DKIM_REQUIRE_TO": "1",
                  "IMAP_PORT": "993", "IMAP_FOLDER": "INBOX", "SMTP_PORT": "465", "INBOUND_TABLE": "inbound"}.items():
         c.setdefault(k, v)
-    c.setdefault("SIGNATURE", "-- \nSent from my Pi\nhttps://github.com/getbeton/pi-my-last-email")
+    c.setdefault("SIGNATURE", "-- \nSent from pi-my-last-email <https://github.com/getbeton/pi-my-last-email>")
     c.setdefault("SESSIONS_DIR", os.path.join(DATA, "sessions"))
     c.setdefault("INBOX_DIR", os.path.join(DATA, "inbox"))
     c["AGENT_ADDRESS"] = c.get("AGENT_ADDRESS", "").lower()
@@ -324,10 +324,11 @@ FETCH = {"imap": imap_fetch, "resend": resend_fetch, "postgres": pg_fetch}
 
 
 # ---- outbound ----
-def send_mail(c, to, subject, text, cc=(), reply_to_msgid=None, refs=(), files=(), auto=False):
-    """Send one plain-text mail. Return its Message-ID (a reply to it maps back to the session)."""
+def send_mail(c, to, subject, text, cc=(), reply_to_msgid=None, refs=(), files=(), auto=False, sign=None):
+    """Send one plain-text mail. Return its Message-ID (a reply to it maps back to the session).
+    sign: add SIGNATURE (default: not for auto mail; the "Accepted" reply signs although it is auto)."""
     msgid = make_msgid(domain=c["FROM_ADDRESS"].split("@")[-1])
-    if c.get("SIGNATURE") and not auto:
+    if c.get("SIGNATURE") and (not auto if sign is None else sign):
         text = text.rstrip() + "\n\n" + c["SIGNATURE"].replace("\\n", "\n")
     headers = {"Message-ID": msgid}
     if reply_to_msgid:
@@ -554,12 +555,12 @@ def thread_ids(msg):
     return list(dict.fromkeys(refs)), (msg.get("Message-ID") or "").strip()
 
 
-def reply(c, st, r, text, files=(), auto=False):
+def reply(c, st, r, text, files=(), auto=False, sign=None):
     subj = r["subject"] or "(no subject)"
     for wait in (10, 60, 300, 0):   # a mail server that is down for a few minutes must not lose a report
         try:
             out = send_mail(c, [r["sender"]], subj if subj.lower().startswith("re:") else f"Re: {subj}", text,
-                            reply_to_msgid=r["msgid"] or None, refs=r["refs"], files=files, auto=auto)
+                            reply_to_msgid=r["msgid"] or None, refs=r["refs"], files=files, auto=auto, sign=sign)
             break
         except Exception as x:
             if not wait:
@@ -988,7 +989,7 @@ def handle(rid, raw, st):
     reply(c, st, r, (f"Принято. Работаю над задачей и пришлю полный отчёт в эту ветку.\nСессия {sid[:8]}." if ru else
                      f"Accepted. I work on the task now and will send the full report to this thread.\nSession {sid[:8]}.")
           + ("" if not known else (" Контекст ветки загружен." if ru else " The earlier mail of this thread is in the session.")),
-          auto=True)
+          auto=True, sign=True)
     who = people(c).get(sender)
     prompt = (f"Email from {who + ' <' + sender + '>' if who else sender}\nSubject: {subject}\nDate: {msg.get('Date')}\n"
               + ("Attachments saved:\n" + "\n".join(files) + "\n" if files else "") + f"\n{text}")
