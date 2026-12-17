@@ -34,7 +34,7 @@ import argparse, base64, concurrent.futures, email, email.policy, fcntl, html, i
 from email.message import EmailMessage
 from email.utils import formataddr, formatdate, getaddresses, make_msgid, parsedate_to_datetime
 
-VERSION = "0.2.2"
+VERSION = "0.2.3"
 HOME = os.path.expanduser("~")
 HERE = os.path.dirname(os.path.realpath(__file__))
 CONF_DIR = os.environ.get("PMLE_CONFIG_DIR", os.path.join(HOME, ".config/pi-my-last-email"))
@@ -53,6 +53,7 @@ UA = f"pi-my-last-email/{VERSION}"
 
 lock = threading.RLock()   # re-entrant: log() takes it too
 thread_locks = {}
+busy = [0]   # tasks in the worker pool (running + queued): the Accepted reply shows the queue position
 _cmd_cache = {}
 
 
@@ -857,7 +858,7 @@ def run_pi(c, sid, prompt, model):
     if model:
         cmd += ["--model", model]
     os.makedirs(c["WORKSPACE"], exist_ok=True)
-    p = subprocess.Popen(cmd + [prompt], cwd=c["WORKSPACE"], env=pi_env(c), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    p = subprocess.Popen(cmd + [prompt], cwd=c["WORKSPACE"], env={**pi_env(c), "MAIL_SESSION": sid}, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                          text=True, start_new_session=True)
     limit = int(float(c["TURN_HOURS"]) * 3600)
     try:
@@ -986,9 +987,12 @@ def handle(rid, raw, st):
         return "accepted: no model"
     files = save_attachments(c, msg, sid)
     ru = bool(re.search(r"[а-яё]", text.lower()))
+    n, wait = int(c["WORKERS"]), busy[0] - int(c["WORKERS"])   # wait: tasks already in the queue
+    queue = ("" if wait < 0 else f"\nВсе {n} воркера заняты, в очереди перед этой задачей: {wait}. Начну, когда освободится воркер." if ru else
+                                f"\nAll {n} workers are busy; {wait} task(s) wait before this one. The work starts when a worker is free.")
     reply(c, st, r, (f"Принято. Работаю над задачей и пришлю полный отчёт в эту ветку.\nСессия {sid[:8]}." if ru else
                      f"Accepted. I work on the task now and will send the full report to this thread.\nSession {sid[:8]}.")
-          + ("" if not known else (" Контекст ветки загружен." if ru else " The earlier mail of this thread is in the session.")),
+          + ("" if not known else (" Контекст ветки загружен." if ru else " The earlier mail of this thread is in the session.")) + queue,
           auto=True, sign=True)
     who = people(c).get(sender)
     prompt = (f"Email from {who + ' <' + sender + '>' if who else sender}\nSubject: {subject}\nDate: {msg.get('Date')}\n"
@@ -997,8 +1001,7 @@ def handle(rid, raw, st):
         model=st["models"].get(sid, "default"))
     with lock:
         st["last"][sid] = r
-    turn(st, rid, r, prompt)
-    return "accepted"
+    return (r, prompt)   # main() runs the turn in the worker pool; the check and the Accepted reply do not wait for a free worker
 
 
 def injected(st):
@@ -1040,9 +1043,26 @@ def main():
                 result = f"error: {type(x).__name__}: {x}"
                 log(event="error", id=label, error=result)
                 notify(cfg(), f"pi-my-last-email error on {label}: {type(x).__name__}: {x}")
+            finally:
+                with lock:
+                    busy[0] -= 1
             if isinstance(result, str):
                 pg_result(cfg(), label, result)
+        with lock:
+            busy[0] += 1
         pool.submit(run)
+
+    def accept(rid, raw):   # in the poll loop: trust check, commands and the Accepted reply; only the Pi turn waits for a worker
+        try:
+            result = handle(rid, raw, st)
+        except Exception as x:
+            result = f"error: {type(x).__name__}: {x}"
+            log(event="error", id=rid, error=result)
+            notify(cfg(), f"pi-my-last-email error on {rid}: {type(x).__name__}: {x}")
+        if isinstance(result, tuple):
+            guarded(turn, rid, st, rid, *result)
+            result = "accepted"
+        pg_result(cfg(), rid, result)
 
     for rid, r in list(st["running"].items()):
         log(event="resume", session=r["sid"], subject=r["subject"])
@@ -1070,7 +1090,7 @@ def main():
                         continue
                     st["seen"].append(rid)  # mark first: a crash must not run a task twice
                     save_state(st)
-                guarded(handle, rid, rid, raw, st)
+                accept(rid, raw)
             save_state(st)
             fails = 0
         except Exception as x:

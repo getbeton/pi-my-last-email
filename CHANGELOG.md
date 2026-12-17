@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.2.3] - 2026-12-17
+
+- The trust check, commands and the "Accepted" reply run when the mail arrives. Only the Pi turn waits for a free worker. When all workers are busy, the "Accepted" reply says so and gives the number of tasks that wait before this one.
+- The agent shell gets `MAIL_SESSION` (the session of the thread). The default prompt tells the agent to start long jobs in the background and schedule a check with `pi-my-last-email inject "$MAIL_SESSION" ...`, not to wait in the turn.
+
 ## [0.2.2] - 2026-12-14
 
 - The default signature is "-- " + "Sent from pi-my-last-email <https://github.com/getbeton/pi-my-last-email>". The "Accepted" reply carries it too (other auto mail does not). `SIGNATURE` in config.env still replaces it; empty = no signature.
