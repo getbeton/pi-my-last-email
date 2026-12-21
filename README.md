@@ -176,6 +176,8 @@ The agent has a shell. Treat the server as the agent's machine, not yours.
 
 - A mail runs the agent only when all are true: one From address in `ALLOWED_SENDERS`; one copy of each of From, To, Cc, Date, Message-ID and Subject; a valid DKIM signature with `d=` the From domain, without `l=`, that covers From, Date and Message-ID (and To or Cc, unless `DKIM_REQUIRE_TO=0`); an agent address in a signed To or Cc; Date not older than 72 h; a Message-ID and a signature not seen before; not an auto-reply. The bridge checks DKIM itself on the raw message with dkimpy. It does not trust a header that a mail server added. Gmail, Google Workspace, Microsoft 365 and Fastmail sign these headers.
 - `DKIM_SELECTORS="example.com=selector1,selector2"` accepts only these keys for a domain. Use it when a sending service (SendGrid, Mailchimp) can also sign for your domain and the agent holds that service's key.
+- `ADMINS="you@example.com"`: only these addresses may send `/connect`, `/model`, `/models` or a model alias. The other allowed senders are users: they get a refusal for a command, and the prompt tells the model the role of each sender. Empty = every allowed sender is an admin. The role in the prompt is advice to the model; a hard limit needs file permissions (run the agent shell as a Unix user that cannot write the config).
+- `SPF_DOMAINS="example.ru"` with `SPF_RECEIVER="receive.forge.rmta.net"`: for a sender domain that does not sign with DKIM, accept the SPF pass that the receiving server wrote above its own top `Received` header (Resend writes `Received-SPF`). This is weaker than DKIM: anyone who can send through that domain's mail servers can use the address. Opt-in per domain.
 - Mail that fails the check gets no reply. When the sender is allowed, you get a notice with the reason.
 - The server needs no open port. The bridge polls the mailbox.
 - The agent shell gets `agent.env`, not `config.env`. The agent runs as the same Unix user, so it can still read `config.env`. Use a mailbox that is only for the agent, and `!command` values (below) to keep keys in a vault.
@@ -228,6 +230,8 @@ No systemd (containers, WSL): `nohup pi-my-last-email run >> ~/.local/state/pi-m
 | `ALLOWED_SENDERS`, `PEOPLE` | | Who may give tasks; `PEOPLE="Ann=ann@example.com"` puts names in the prompt |
 | `ADMIN`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `NOTIFY_EACH` | | Notices by mail or Telegram; `NOTIFY_EACH=1` also notes each reply |
 | `DKIM_REQUIRE_TO`, `DKIM_SELECTORS`, `MAX_AGE_HOURS` | 1, -, 72 | Trust check |
+| `ADMINS` | all allowed senders | Who may send `/connect`, `/model`, `/models` and model aliases |
+| `SPF_DOMAINS`, `SPF_RECEIVER` | - | SPF instead of DKIM for these sender domains, from the receiver's own header |
 | `WORKSPACE`, `SESSIONS_DIR`, `INBOX_DIR` | `~/workspace`, data dir | |
 | `MODEL`, `FALLBACK_MODEL`, `MODEL_ALIASES` | | Pi model ids |
 | `PI`, `EXTRA_PATH` | `pi` on PATH | |

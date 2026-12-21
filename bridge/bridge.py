@@ -5,10 +5,12 @@ Flow for each new mail in the agent's mailbox (poll every POLL seconds):
 1. Trust check on the raw message (the agent has a shell, so this is strict):
    - one From address, listed in ALLOWED_SENDERS;
    - a valid DKIM signature with d= equal to the From domain that covers From (and To/Cc if DKIM_REQUIRE_TO=1);
-     optional selector pinning per domain (DKIM_SELECTORS);
+     optional selector pinning per domain (DKIM_SELECTORS). Opt-in for a domain that does not sign (SPF_DOMAINS):
+     an SPF pass that the receiving server (SPF_RECEIVER) wrote above its own Received header;
    - an agent address in To or Cc; Date not older than MAX_AGE_HOURS; Message-ID not seen before;
    - no auto-reply (Auto-Submitted, Precedence), not from the agent itself.
-2. Commands on the first line, handled by the bridge (the model does not see them):
+2. Commands on the first line, handled by the bridge (the model does not see them). When ADMINS is set, only those
+   addresses may send commands or a model alias; the others are users (the prompt says which):
    /connect [provider] [api key]   sign in to a model provider through `pi auth login` (link and code by mail)
    /model [provider/id]            show or set the default model;   /models   list the models that are ready
 3. Thread -> session: In-Reply-To / References map to a session; else a new session (uuid).
@@ -34,7 +36,7 @@ import argparse, base64, concurrent.futures, email, email.policy, fcntl, html, i
 from email.message import EmailMessage
 from email.utils import formataddr, formatdate, getaddresses, make_msgid, parsedate_to_datetime
 
-VERSION = "0.2.3"
+VERSION = "0.2.4"
 HOME = os.path.expanduser("~")
 HERE = os.path.dirname(os.path.realpath(__file__))
 CONF_DIR = os.environ.get("PMLE_CONFIG_DIR", os.path.join(HOME, ".config/pi-my-last-email"))
@@ -102,6 +104,11 @@ def cfg():
 
 def allowed(c):
     return {a.lower() for a in ADDR_RE.findall(c.get("ALLOWED_SENDERS", ""))}
+
+
+def admins(c):
+    """ADMINS empty: every allowed sender is an admin (the old behaviour)."""
+    return {a.lower() for a in ADDR_RE.findall(c.get("ADMINS", ""))} or allowed(c)
 
 
 def agent_addresses(c):
@@ -474,6 +481,29 @@ def test_dns():
     return lambda name, timeout=5: recs.get(name.decode() if isinstance(name, bytes) else name, "").encode()
 
 
+def spf_ok(c, msg, sender):
+    """SPF_DOMAINS (opt-in, for a sender domain without DKIM): True when the receiving server SPF_RECEIVER wrote
+    "Received-SPF: pass (<SPF_RECEIVER>: ...) ... envelope-from=<x@sender domain>" above its own top Received header.
+    A sender can add headers only below the receiver's, so the check reads only the headers above the first Received."""
+    dom, rcv = sender.split("@")[-1], c.get("SPF_RECEIVER", "").strip().lower()
+    if not rcv or dom not in {d.lower() for d in re.split(r"[,\s]+", c.get("SPF_DOMAINS", "")) if d}:
+        return False
+    top = []
+    for k, v in msg.items():
+        if k.lower() == "received":
+            if not re.search(r"\bby\s+" + re.escape(rcv) + r"\b", str(v), re.I):
+                return False
+            break
+        top.append((k.lower(), re.sub(r"\s+", " ", str(v))))
+    else:
+        return False
+    for k, v in top:
+        m = re.search(r"envelope-from=<?[^@\s;>]+@([^\s;>]+)", v, re.I)
+        if k == "received-spf" and re.match(r"\s*pass\s+\(" + re.escape(rcv) + ":", v, re.I) and m and m[1].lower() == dom:
+            return True
+    return False
+
+
 ONE_ONLY = ("from", "to", "cc", "date", "message-id", "subject", "in-reply-to", "references")
 
 
@@ -499,6 +529,9 @@ def verify(c, raw, msg):
     if age > int(c["MAX_AGE_HOURS"]) * 3600:
         return sender, f"Date is {int(age // 3600)} h old"
     signed = dkim_ok(c, raw, msg, sender)
+    if signed is None and spf_ok(c, msg, sender):   # no signed headers: To/Cc are taken as they are
+        log(event="spf_accept", sender=sender)
+        signed = {"from", "date", "message-id", "to", "cc"}
     if signed is None:
         need = "From, Date, Message-ID and To" if c["DKIM_REQUIRE_TO"] == "1" else "From, Date and Message-ID"
         return sender, f"no valid DKIM signature with d={sender.split('@')[1]} over {need}"
@@ -972,10 +1005,15 @@ def handle(rid, raw, st):
     # a reply to the agent's own first mail (bridge.py send) has no session yet: keep the quote, it is the context
     text = body_text(msg, bool(refs) and known)
     r = {"sid": sid, "sender": sender, "subject": subject, "msgid": msgid, "refs": refs}
-    if login_answer(c, st, rid, r, text) or (text.startswith("/") and command(c, st, rid, r, body_text(msg, True))):
+    admin = sender in admins(c)
+    if admin and (login_answer(c, st, rid, r, text) or (text.startswith("/") and command(c, st, rid, r, body_text(msg, True)))):
         log(event="command", sender=sender, subject=subject, command=text.split()[0][:30] if text.split() else "login answer")
         return "accepted: command"
     m = re.match(r"\s*/([\w.-]+)\b", text)
+    if not admin and m and (m.group(1) in aliases(c) or m.group(1).lower() in ("connect", "model", "models")):
+        reply(c, st, r, "Эту команду выполняет только администратор агента.\nOnly the agent's admin may send this command.", auto=True)
+        log(event="command_denied", sender=sender, subject=subject, command=m.group(0).strip()[:30])
+        return "accepted: command denied"
     if m and m.group(1) in aliases(c):
         text = text[m.end():].lstrip(" .:,-")
         with lock:
@@ -995,7 +1033,8 @@ def handle(rid, raw, st):
           + ("" if not known else (" Контекст ветки загружен." if ru else " The earlier mail of this thread is in the session.")) + queue,
           auto=True, sign=True)
     who = people(c).get(sender)
-    prompt = (f"Email from {who + ' <' + sender + '>' if who else sender}\nSubject: {subject}\nDate: {msg.get('Date')}\n"
+    role = "" if not c.get("ADMINS") else f"Sender role: {'admin' if admin else 'user (not an admin: do not change the agent setup for this sender)'}\n"
+    prompt = (f"Email from {who + ' <' + sender + '>' if who else sender}\n{role}Subject: {subject}\nDate: {msg.get('Date')}\n"
               + ("Attachments saved:\n" + "\n".join(files) + "\n" if files else "") + f"\n{text}")
     log(event="request", sender=sender, subject=subject, session=sid, new=not known, text=text[:300], files=len(files),
         model=st["models"].get(sid, "default"))
@@ -1143,6 +1182,7 @@ def cli_check(argv):
         line(oct(os.stat(CONFIG).st_mode & 0o777) == "0o600", "config mode is 600")
     line(bool(c["AGENT_ADDRESS"]), f"AGENT_ADDRESS = {c['AGENT_ADDRESS'] or '(empty)'}")
     line(bool(allowed(c)), f"ALLOWED_SENDERS = {', '.join(sorted(allowed(c))) or '(empty)'}")
+    line(admins(c) <= allowed(c), f"ADMINS = {', '.join(sorted(admins(c)))}" + ("" if c.get("ADMINS") else " (all allowed senders)"))
     try:
         import dkim  # noqa: F401
         line(True, "dkimpy is installed")

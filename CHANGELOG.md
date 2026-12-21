@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.4] - unreleased
+
+- `ADMINS`: only these senders may send `/connect`, `/model`, `/models` or a model alias. Other allowed senders get a short refusal (Russian and English), and the prompt has a line "Sender role: admin" or "Sender role: user". Empty = the old behaviour.
+- `SPF_DOMAINS` + `SPF_RECEIVER`: opt-in SPF path for a sender domain without DKIM. The bridge reads only the `Received-SPF` that the receiving server wrote above its own top `Received` header, and the envelope-from domain must be the From domain.
+- `check` prints `ADMINS`.
+- Tests: units 33 checks (SPF and ADMINS cases added), e2e 41 checks.
+
 ## [0.2.3] - 2026-12-17
 
 - The trust check, commands and the "Accepted" reply run when the mail arrives. Only the Pi turn waits for a free worker. When all workers are busy, the "Accepted" reply says so and gives the number of tasks that wait before this one.
