@@ -5,10 +5,12 @@ Flow for each new mail in the agent's mailbox (poll every POLL seconds):
 1. Trust check on the raw message (the agent has a shell, so this is strict):
    - one From address, listed in ALLOWED_SENDERS;
    - a valid DKIM signature with d= equal to the From domain that covers From (and To/Cc if DKIM_REQUIRE_TO=1);
-     optional selector pinning per domain (DKIM_SELECTORS);
+     optional selector pinning per domain (DKIM_SELECTORS). Opt-in for a domain that does not sign (SPF_DOMAINS):
+     an SPF pass that the receiving server (SPF_RECEIVER) wrote above its own Received header;
    - an agent address in To or Cc; Date not older than MAX_AGE_HOURS; Message-ID not seen before;
    - no auto-reply (Auto-Submitted, Precedence), not from the agent itself.
-2. Commands on the first line, handled by the bridge (the model does not see them):
+2. Commands on the first line, handled by the bridge (the model does not see them). When ADMINS is set, only those
+   addresses may send commands or a model alias; the others are users (the prompt says which):
    /connect [provider] [api key]   sign in to a model provider through `pi auth login` (link and code by mail)
    /model [provider/id]            show or set the default model;   /models   list the models that are ready
 3. Thread -> session: In-Reply-To / References map to a session; else a new session (uuid).
@@ -34,7 +36,7 @@ import argparse, base64, concurrent.futures, email, email.policy, fcntl, html, i
 from email.message import EmailMessage
 from email.utils import formataddr, formatdate, getaddresses, make_msgid, parsedate_to_datetime
 
-VERSION = "0.2.2"
+VERSION = "0.2.4"
 HOME = os.path.expanduser("~")
 HERE = os.path.dirname(os.path.realpath(__file__))
 CONF_DIR = os.environ.get("PMLE_CONFIG_DIR", os.path.join(HOME, ".config/pi-my-last-email"))
@@ -53,6 +55,7 @@ UA = f"pi-my-last-email/{VERSION}"
 
 lock = threading.RLock()   # re-entrant: log() takes it too
 thread_locks = {}
+busy = [0]   # tasks in the worker pool (running + queued): the Accepted reply shows the queue position
 _cmd_cache = {}
 
 
@@ -101,6 +104,11 @@ def cfg():
 
 def allowed(c):
     return {a.lower() for a in ADDR_RE.findall(c.get("ALLOWED_SENDERS", ""))}
+
+
+def admins(c):
+    """ADMINS empty: every allowed sender is an admin (the old behaviour)."""
+    return {a.lower() for a in ADDR_RE.findall(c.get("ADMINS", ""))} or allowed(c)
 
 
 def agent_addresses(c):
@@ -324,7 +332,25 @@ FETCH = {"imap": imap_fetch, "resend": resend_fetch, "postgres": pg_fetch}
 
 
 # ---- outbound ----
-def send_mail(c, to, subject, text, cc=(), reply_to_msgid=None, refs=(), files=(), auto=False, sign=None):
+def attach_roots(c):
+    """Folders that an agent report may attach files from: HOME, /tmp, WORKSPACE and ATTACH_DIRS (comma-separated)."""
+    dirs = [HOME, "/tmp", c["WORKSPACE"], *[d for d in re.split(r"[,\s]+", c.get("ATTACH_DIRS", "")) if d]]
+    return tuple(os.path.realpath(os.path.expanduser(d)).rstrip("/") + "/" for d in dirs)
+
+
+def read_attachment(p, roots=None):
+    """Read a file; with roots, the file that is really open must lie under one of them. The path is checked on the
+    open descriptor (/proc/self/fd), so a symlink swapped in after an earlier check cannot point outside."""
+    with open(p, "rb") as f:
+        if roots:
+            fd = f"/proc/self/fd/{f.fileno()}"
+            real = os.readlink(fd) if os.path.exists(fd) else os.path.realpath(p)
+            if not real.startswith(roots):
+                raise PermissionError(1, "outside the folders that the agent may attach from")
+        return f.read()
+
+
+def send_mail(c, to, subject, text, cc=(), reply_to_msgid=None, refs=(), files=(), auto=False, sign=None, roots=None):
     """Send one plain-text mail. Return its Message-ID (a reply to it maps back to the session).
     sign: add SIGNATURE (default: not for auto mail; the "Accepted" reply signs although it is auto)."""
     msgid = make_msgid(domain=c["FROM_ADDRESS"].split("@")[-1])
@@ -339,7 +365,7 @@ def send_mail(c, to, subject, text, cc=(), reply_to_msgid=None, refs=(), files=(
     atts, size, notes = [], 0, ""
     for p in files:
         try:
-            data = open(p, "rb").read()
+            data = read_attachment(p, roots)
         except OSError as x:
             notes += f"\n\n[attachment skipped: {p}: {x.strerror}]"
             continue
@@ -473,6 +499,29 @@ def test_dns():
     return lambda name, timeout=5: recs.get(name.decode() if isinstance(name, bytes) else name, "").encode()
 
 
+def spf_ok(c, msg, sender):
+    """SPF_DOMAINS (opt-in, for a sender domain without DKIM): True when the receiving server SPF_RECEIVER wrote
+    "Received-SPF: pass (<SPF_RECEIVER>: ...) ... envelope-from=<x@sender domain>" above its own top Received header.
+    A sender can add headers only below the receiver's, so the check reads only the headers above the first Received."""
+    dom, rcv = sender.split("@")[-1], c.get("SPF_RECEIVER", "").strip().lower()
+    if not rcv or dom not in {d.lower() for d in re.split(r"[,\s]+", c.get("SPF_DOMAINS", "")) if d}:
+        return False
+    top = []
+    for k, v in msg.items():
+        if k.lower() == "received":
+            if not re.search(r"\bby\s+" + re.escape(rcv) + r"\b", str(v), re.I):
+                return False
+            break
+        top.append((k.lower(), re.sub(r"\s+", " ", str(v))))
+    else:
+        return False
+    for k, v in top:
+        m = re.search(r"envelope-from=<?[^@\s;>]+@([^\s;>]+)", v, re.I)
+        if k == "received-spf" and re.match(r"\s*pass\s+\(" + re.escape(rcv) + ":", v, re.I) and m and m[1].lower() == dom:
+            return True
+    return False
+
+
 ONE_ONLY = ("from", "to", "cc", "date", "message-id", "subject", "in-reply-to", "references")
 
 
@@ -498,6 +547,9 @@ def verify(c, raw, msg):
     if age > int(c["MAX_AGE_HOURS"]) * 3600:
         return sender, f"Date is {int(age // 3600)} h old"
     signed = dkim_ok(c, raw, msg, sender)
+    if signed is None and spf_ok(c, msg, sender):   # no signed headers: To/Cc are taken as they are
+        log(event="spf_accept", sender=sender)
+        signed = {"from", "date", "message-id", "to", "cc"}
     if signed is None:
         need = "From, Date, Message-ID and To" if c["DKIM_REQUIRE_TO"] == "1" else "From, Date and Message-ID"
         return sender, f"no valid DKIM signature with d={sender.split('@')[1]} over {need}"
@@ -555,12 +607,12 @@ def thread_ids(msg):
     return list(dict.fromkeys(refs)), (msg.get("Message-ID") or "").strip()
 
 
-def reply(c, st, r, text, files=(), auto=False, sign=None):
+def reply(c, st, r, text, files=(), auto=False, sign=None, roots=None):
     subj = r["subject"] or "(no subject)"
     for wait in (10, 60, 300, 0):   # a mail server that is down for a few minutes must not lose a report
         try:
             out = send_mail(c, [r["sender"]], subj if subj.lower().startswith("re:") else f"Re: {subj}", text,
-                            reply_to_msgid=r["msgid"] or None, refs=r["refs"], files=files, auto=auto, sign=sign)
+                            reply_to_msgid=r["msgid"] or None, refs=r["refs"], files=files, auto=auto, sign=sign, roots=roots)
             break
         except Exception as x:
             if not wait:
@@ -857,7 +909,7 @@ def run_pi(c, sid, prompt, model):
     if model:
         cmd += ["--model", model]
     os.makedirs(c["WORKSPACE"], exist_ok=True)
-    p = subprocess.Popen(cmd + [prompt], cwd=c["WORKSPACE"], env=pi_env(c), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    p = subprocess.Popen(cmd + [prompt], cwd=c["WORKSPACE"], env={**pi_env(c), "MAIL_SESSION": sid}, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                          text=True, start_new_session=True)
     limit = int(float(c["TURN_HOURS"]) * 3600)
     try:
@@ -919,10 +971,10 @@ def turn(st, rid, r, prompt, resume=False):
                           "Reply to this email to continue in the same session.")
             with lock:   # keep the report: after a restart the bridge sends it again instead of a new turn
                 r["report"] = report or "The agent finished with no text. Reply to this email to ask for the report."
-                r["files"] = [p for p in attach if os.path.realpath(p).startswith((HOME + "/", "/tmp/"))]
+                r["files"] = [p for p in attach if os.path.realpath(p).startswith(attach_roots(c))]
                 save_state(st)
         report, files = r["report"], r.get("files", [])
-        reply(c, st, r, report, files)
+        reply(c, st, r, report, files, roots=attach_roots(c))
         with lock:
             st["running"].pop(rid, None)
             save_state(st)
@@ -971,10 +1023,15 @@ def handle(rid, raw, st):
     # a reply to the agent's own first mail (bridge.py send) has no session yet: keep the quote, it is the context
     text = body_text(msg, bool(refs) and known)
     r = {"sid": sid, "sender": sender, "subject": subject, "msgid": msgid, "refs": refs}
-    if login_answer(c, st, rid, r, text) or (text.startswith("/") and command(c, st, rid, r, body_text(msg, True))):
+    admin = sender in admins(c)
+    if admin and (login_answer(c, st, rid, r, text) or (text.startswith("/") and command(c, st, rid, r, body_text(msg, True)))):
         log(event="command", sender=sender, subject=subject, command=text.split()[0][:30] if text.split() else "login answer")
         return "accepted: command"
     m = re.match(r"\s*/([\w.-]+)\b", text)
+    if not admin and m and (m.group(1) in aliases(c) or m.group(1).lower() in ("connect", "model", "models")):
+        reply(c, st, r, "Эту команду выполняет только администратор агента.\nOnly the agent's admin may send this command.", auto=True)
+        log(event="command_denied", sender=sender, subject=subject, command=m.group(0).strip()[:30])
+        return "accepted: command denied"
     if m and m.group(1) in aliases(c):
         text = text[m.end():].lstrip(" .:,-")
         with lock:
@@ -986,19 +1043,22 @@ def handle(rid, raw, st):
         return "accepted: no model"
     files = save_attachments(c, msg, sid)
     ru = bool(re.search(r"[а-яё]", text.lower()))
+    n, wait = int(c["WORKERS"]), busy[0] - int(c["WORKERS"])   # wait: tasks already in the queue
+    queue = ("" if wait < 0 else f"\nВсе {n} воркера заняты, в очереди перед этой задачей: {wait}. Начну, когда освободится воркер." if ru else
+                                f"\nAll {n} workers are busy; {wait} task(s) wait before this one. The work starts when a worker is free.")
     reply(c, st, r, (f"Принято. Работаю над задачей и пришлю полный отчёт в эту ветку.\nСессия {sid[:8]}." if ru else
                      f"Accepted. I work on the task now and will send the full report to this thread.\nSession {sid[:8]}.")
-          + ("" if not known else (" Контекст ветки загружен." if ru else " The earlier mail of this thread is in the session.")),
+          + ("" if not known else (" Контекст ветки загружен." if ru else " The earlier mail of this thread is in the session.")) + queue,
           auto=True, sign=True)
     who = people(c).get(sender)
-    prompt = (f"Email from {who + ' <' + sender + '>' if who else sender}\nSubject: {subject}\nDate: {msg.get('Date')}\n"
+    role = "" if not c.get("ADMINS") else f"Sender role: {'admin' if admin else 'user (not an admin: do not change the agent setup for this sender)'}\n"
+    prompt = (f"Email from {who + ' <' + sender + '>' if who else sender}\n{role}Subject: {subject}\nDate: {msg.get('Date')}\n"
               + ("Attachments saved:\n" + "\n".join(files) + "\n" if files else "") + f"\n{text}")
     log(event="request", sender=sender, subject=subject, session=sid, new=not known, text=text[:300], files=len(files),
         model=st["models"].get(sid, "default"))
     with lock:
         st["last"][sid] = r
-    turn(st, rid, r, prompt)
-    return "accepted"
+    return (r, prompt)   # main() runs the turn in the worker pool; the check and the Accepted reply do not wait for a free worker
 
 
 def injected(st):
@@ -1040,9 +1100,26 @@ def main():
                 result = f"error: {type(x).__name__}: {x}"
                 log(event="error", id=label, error=result)
                 notify(cfg(), f"pi-my-last-email error on {label}: {type(x).__name__}: {x}")
+            finally:
+                with lock:
+                    busy[0] -= 1
             if isinstance(result, str):
                 pg_result(cfg(), label, result)
+        with lock:
+            busy[0] += 1
         pool.submit(run)
+
+    def accept(rid, raw):   # in the poll loop: trust check, commands and the Accepted reply; only the Pi turn waits for a worker
+        try:
+            result = handle(rid, raw, st)
+        except Exception as x:
+            result = f"error: {type(x).__name__}: {x}"
+            log(event="error", id=rid, error=result)
+            notify(cfg(), f"pi-my-last-email error on {rid}: {type(x).__name__}: {x}")
+        if isinstance(result, tuple):
+            guarded(turn, rid, st, rid, *result)
+            result = "accepted"
+        pg_result(cfg(), rid, result)
 
     for rid, r in list(st["running"].items()):
         log(event="resume", session=r["sid"], subject=r["subject"])
@@ -1070,7 +1147,7 @@ def main():
                         continue
                     st["seen"].append(rid)  # mark first: a crash must not run a task twice
                     save_state(st)
-                guarded(handle, rid, rid, raw, st)
+                accept(rid, raw)
             save_state(st)
             fails = 0
         except Exception as x:
@@ -1123,6 +1200,7 @@ def cli_check(argv):
         line(oct(os.stat(CONFIG).st_mode & 0o777) == "0o600", "config mode is 600")
     line(bool(c["AGENT_ADDRESS"]), f"AGENT_ADDRESS = {c['AGENT_ADDRESS'] or '(empty)'}")
     line(bool(allowed(c)), f"ALLOWED_SENDERS = {', '.join(sorted(allowed(c))) or '(empty)'}")
+    line(admins(c) <= allowed(c), f"ADMINS = {', '.join(sorted(admins(c)))}" + ("" if c.get("ADMINS") else " (all allowed senders)"))
     try:
         import dkim  # noqa: F401
         line(True, "dkimpy is installed")
