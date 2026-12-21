@@ -332,7 +332,25 @@ FETCH = {"imap": imap_fetch, "resend": resend_fetch, "postgres": pg_fetch}
 
 
 # ---- outbound ----
-def send_mail(c, to, subject, text, cc=(), reply_to_msgid=None, refs=(), files=(), auto=False, sign=None):
+def attach_roots(c):
+    """Folders that an agent report may attach files from: HOME, /tmp, WORKSPACE and ATTACH_DIRS (comma-separated)."""
+    dirs = [HOME, "/tmp", c["WORKSPACE"], *[d for d in re.split(r"[,\s]+", c.get("ATTACH_DIRS", "")) if d]]
+    return tuple(os.path.realpath(os.path.expanduser(d)).rstrip("/") + "/" for d in dirs)
+
+
+def read_attachment(p, roots=None):
+    """Read a file; with roots, the file that is really open must lie under one of them. The path is checked on the
+    open descriptor (/proc/self/fd), so a symlink swapped in after an earlier check cannot point outside."""
+    with open(p, "rb") as f:
+        if roots:
+            fd = f"/proc/self/fd/{f.fileno()}"
+            real = os.readlink(fd) if os.path.exists(fd) else os.path.realpath(p)
+            if not real.startswith(roots):
+                raise PermissionError(1, "outside the folders that the agent may attach from")
+        return f.read()
+
+
+def send_mail(c, to, subject, text, cc=(), reply_to_msgid=None, refs=(), files=(), auto=False, sign=None, roots=None):
     """Send one plain-text mail. Return its Message-ID (a reply to it maps back to the session).
     sign: add SIGNATURE (default: not for auto mail; the "Accepted" reply signs although it is auto)."""
     msgid = make_msgid(domain=c["FROM_ADDRESS"].split("@")[-1])
@@ -347,7 +365,7 @@ def send_mail(c, to, subject, text, cc=(), reply_to_msgid=None, refs=(), files=(
     atts, size, notes = [], 0, ""
     for p in files:
         try:
-            data = open(p, "rb").read()
+            data = read_attachment(p, roots)
         except OSError as x:
             notes += f"\n\n[attachment skipped: {p}: {x.strerror}]"
             continue
@@ -589,12 +607,12 @@ def thread_ids(msg):
     return list(dict.fromkeys(refs)), (msg.get("Message-ID") or "").strip()
 
 
-def reply(c, st, r, text, files=(), auto=False, sign=None):
+def reply(c, st, r, text, files=(), auto=False, sign=None, roots=None):
     subj = r["subject"] or "(no subject)"
     for wait in (10, 60, 300, 0):   # a mail server that is down for a few minutes must not lose a report
         try:
             out = send_mail(c, [r["sender"]], subj if subj.lower().startswith("re:") else f"Re: {subj}", text,
-                            reply_to_msgid=r["msgid"] or None, refs=r["refs"], files=files, auto=auto, sign=sign)
+                            reply_to_msgid=r["msgid"] or None, refs=r["refs"], files=files, auto=auto, sign=sign, roots=roots)
             break
         except Exception as x:
             if not wait:
@@ -953,10 +971,10 @@ def turn(st, rid, r, prompt, resume=False):
                           "Reply to this email to continue in the same session.")
             with lock:   # keep the report: after a restart the bridge sends it again instead of a new turn
                 r["report"] = report or "The agent finished with no text. Reply to this email to ask for the report."
-                r["files"] = [p for p in attach if os.path.realpath(p).startswith((HOME + "/", "/tmp/"))]
+                r["files"] = [p for p in attach if os.path.realpath(p).startswith(attach_roots(c))]
                 save_state(st)
         report, files = r["report"], r.get("files", [])
-        reply(c, st, r, report, files)
+        reply(c, st, r, report, files, roots=attach_roots(c))
         with lock:
             st["running"].pop(rid, None)
             save_state(st)

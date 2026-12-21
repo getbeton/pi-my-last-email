@@ -4,7 +4,7 @@
     /tmp/v/bin/python tests/units.py                       # Postgres part runs when PMLE_TEST_PG_URL is set
     PMLE_TEST_PG_URL=postgresql://user@localhost:5432/postgres /tmp/v/bin/python tests/units.py
 """
-import importlib.util, json, os, sys, tempfile, uuid
+import importlib.util, json, os, shutil, sys, tempfile, uuid
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 tmp = tempfile.mkdtemp(prefix="pmle-units-")
@@ -128,6 +128,20 @@ out = handle("user@example.com", "Привет, сделай отчёт")
 check("user: task runs with role user", isinstance(out, tuple) and "Sender role: user" in out[1], out)
 out = handle("boss@example.com", "/grok do it")
 check("admin: alias works, role admin", isinstance(out, tuple) and "Sender role: admin" in out[1] and out[1].rstrip().endswith("do it"), out)
+
+# Attachments: WORKSPACE is a root; a file outside every root, or a symlink out of a root, is refused at read time
+ws, out_dir = f"{tmp}/ws", tempfile.mkdtemp(prefix="pmle-out-", dir="/var/tmp")
+os.makedirs(ws, exist_ok=True)
+open(f"{ws}/r.txt", "w").write("ok"); open(f"{out_dir}/secret.txt", "w").write("secret")
+os.symlink(f"{out_dir}/secret.txt", f"{ws}/link.txt")
+roots = bridge.attach_roots({"WORKSPACE": ws})
+check("attach: file in WORKSPACE", bridge.read_attachment(f"{ws}/r.txt", roots) == b"ok")
+for name, path in (("attach: file outside the roots refused", f"{out_dir}/secret.txt"), ("attach: symlink out of WORKSPACE refused", f"{ws}/link.txt")):
+    try:
+        bridge.read_attachment(path, roots); check(name, False, "read")
+    except PermissionError:
+        check(name, True)
+shutil.rmtree(out_dir)
 
 # Postgres inbound (needs a database)
 pg = os.environ.get("PMLE_TEST_PG_URL")

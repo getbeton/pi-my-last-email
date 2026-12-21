@@ -4,8 +4,9 @@
 
 - `ADMINS`: only these senders may send `/connect`, `/model`, `/models` or a model alias. Other allowed senders get a short refusal (Russian and English), and the prompt has a line "Sender role: admin" or "Sender role: user". Empty = the old behaviour.
 - `SPF_DOMAINS` + `SPF_RECEIVER`: opt-in SPF path for a sender domain without DKIM. The bridge reads only the `Received-SPF` that the receiving server wrote above its own top `Received` header, and the envelope-from domain must be the From domain.
+- Attachments of a report may come from `HOME`, `/tmp`, `WORKSPACE` (new) and `ATTACH_DIRS`. The bridge checks the path of the file that it really opened (`/proc/self/fd`), so a symlink that the agent swaps in after the first check cannot point outside.
 - `check` prints `ADMINS`.
-- Tests: units 33 checks (SPF and ADMINS cases added), e2e 41 checks.
+- Tests: units 36 checks (SPF, ADMINS and attachment cases added), e2e 41 checks.
 
 ## [0.2.3] - 2026-12-17
 

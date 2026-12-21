@@ -230,6 +230,7 @@ No systemd (containers, WSL): `nohup pi-my-last-email run >> ~/.local/state/pi-m
 | `ALLOWED_SENDERS`, `PEOPLE` | | Who may give tasks; `PEOPLE="Ann=ann@example.com"` puts names in the prompt |
 | `ADMIN`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `NOTIFY_EACH` | | Notices by mail or Telegram; `NOTIFY_EACH=1` also notes each reply |
 | `DKIM_REQUIRE_TO`, `DKIM_SELECTORS`, `MAX_AGE_HOURS` | 1, -, 72 | Trust check |
+| `ATTACH_DIRS` | - | More folders that a report may attach files from (always: home, /tmp, WORKSPACE) |
 | `ADMINS` | all allowed senders | Who may send `/connect`, `/model`, `/models` and model aliases |
 | `SPF_DOMAINS`, `SPF_RECEIVER` | - | SPF instead of DKIM for these sender domains, from the receiver's own header |
 | `WORKSPACE`, `SESSIONS_DIR`, `INBOX_DIR` | `~/workspace`, data dir | |
