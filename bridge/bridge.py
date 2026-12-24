@@ -600,9 +600,23 @@ def body_text(msg, strip_quote):
     return re.sub(r"\n{3,}", "\n\n", t.replace("\r", "")).strip().encode()[:100000].decode(errors="ignore")
 
 
+def attachment_parts(p):
+    """Files of a mail. iter_attachments() skips parts inside multipart/alternative, where Apple Mail puts the file of a
+    forwarded mail (alternative > [text/plain, mixed > [html, file, html]]). A message/* part is one attachment."""
+    if p.get_content_maintype() == "message":
+        yield p
+    elif p.is_multipart():
+        for s in p.iter_parts():
+            yield from attachment_parts(s)
+    elif p.get_content_disposition() == "attachment" or (p.get_filename() and p.get_content_disposition() != "inline") \
+            or (p.get_content_disposition() == "inline" and p.get_filename() and p.get_content_maintype() != "text"):
+        yield p
+
+
 def save_attachments(c, msg, sid):
     out = []
-    for i, part in enumerate(msg.iter_attachments(), 1):
+    parts = [s for top in (msg.iter_parts() if msg.is_multipart() else []) for s in attachment_parts(top)]
+    for i, part in enumerate(parts, 1):
         name = re.sub(r"[^\w.\-]+", "_", part.get_filename() or ("message.eml" if part.get_content_maintype() == "message" else "file"))[:120]
         data = part.get_payload(decode=True) if part.get_content_maintype() != "message" else part.get_content().as_bytes()
         data = data or b""

@@ -212,5 +212,20 @@ if pg:
 else:
     print("SKIP postgres: set PMLE_TEST_PG_URL")
 
+# Apple Mail forward: the file sits in multipart/alternative > multipart/mixed (iter_attachments() misses it)
+import email, email.policy
+raw = (b"From: v@x\r\nSubject: Fwd\r\nMIME-Version: 1.0\r\nContent-Type: multipart/alternative; boundary=A\r\n\r\n"
+       b"--A\r\nContent-Type: text/plain\r\n\r\nhello\r\n--A\r\nContent-Type: multipart/mixed; boundary=B\r\n\r\n"
+       b"--B\r\nContent-Type: text/html\r\n\r\n<p>hello</p>\r\n--B\r\nContent-Type: text/plain\r\nContent-Disposition: attachment; filename=\"tree.ged\"\r\n\r\n0 HEAD\r\n"
+       b"--B\r\nContent-Type: text/html\r\n\r\n<p>bye</p>\r\n--B--\r\n--A--\r\n")
+m = email.message_from_bytes(raw, policy=email.policy.default)
+config(AGENT_ADDRESS="a@example.com")
+saved = bridge.save_attachments(bridge.cfg(), m, "s1")
+check("attachments: file nested in multipart/alternative is saved", len(saved) == 1 and "tree.ged" in saved[0] and open(saved[0].split(" (")[0]).read().startswith("0 HEAD"), saved)
+raw2 = (b"From: v@x\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\nContent-Type: text/plain\r\n\r\nbody\r\n"
+        b"--B\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename=a.pdf\r\n\r\nPDF\r\n--B--\r\n")
+saved2 = bridge.save_attachments(bridge.cfg(), email.message_from_bytes(raw2, policy=email.policy.default), "s2")
+check("attachments: plain multipart/mixed still gives one file, body text is not a file", len(saved2) == 1 and "a.pdf" in saved2[0], saved2)
+
 print(f"\n{sum(results)}/{len(results)} passed")
 sys.exit(0 if all(results) else 1)
