@@ -13,6 +13,7 @@
   - After a restart, the turns of one thread run in one worker in order: the stopped turn first, then the queued mail by arrival time.
   - The model alias of a mail stays with its task. A later alias in the same thread does not change a task that already waits.
   - The agent env keeps `PMLE_CONFIG_DIR`, `PMLE_DATA_DIR` and `PMLE_STATE_DIR`, so `inject` from the agent finds a service with a custom state folder.
+- Attachments nested in multipart/alternative (Apple Mail forwards) are saved for the agent.
 - Known, not fixed: commands (`/connect claude`) and send retries run in the poll loop and can delay intake for minutes; an injected report goes to the last sender of the thread.
 - Tests: units 42 checks (SPF, ADMINS, attachment, inject role, queue restart order), e2e 41 checks.
 
