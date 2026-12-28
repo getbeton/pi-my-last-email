@@ -4,7 +4,7 @@
     /tmp/v/bin/python tests/units.py                       # Postgres part runs when PMLE_TEST_PG_URL is set
     PMLE_TEST_PG_URL=postgresql://user@localhost:5432/postgres /tmp/v/bin/python tests/units.py
 """
-import importlib.util, json, os, sys, tempfile, uuid
+import importlib.util, json, os, shutil, sys, tempfile, uuid
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 tmp = tempfile.mkdtemp(prefix="pmle-units-")
@@ -87,6 +87,103 @@ c = bridge.cfg()
 check("PEOPLE map", bridge.people(c) == {"ann@example.com": "Ann", "bob@example.com": "Bob"}, bridge.people(c))
 check("MODEL_ALIASES map", bridge.aliases(c) == {"main": "x/a", "grok": "xai/grok"})
 check("secret shapes hidden", bridge.clean("key sk-abc123456789012345 ok") == "key [hidden] ok")
+
+# SPF_DOMAINS: the receiver's Received-SPF above its own Received header; nothing a sender writes below it counts
+import email as _email, email.policy as _policy
+def mail(top):
+    return _email.message_from_string(top + "From: Ann <ann@nodkim.test>\nTo: a@example.com\nSubject: s\n\nhi\n", policy=_policy.default)
+RCV = "Received: from mx.nodkim.test (1.2.3.4) by receive.example.net (MTA) for <a@example.com>; Mon, 21 Dec 2026 09:08:37 +0000\n"
+SPF = "Received-SPF: pass (receive.example.net: domain of nodkim.test designates 1.2.3.4 as permitted sender) client-ip=1.2.3.4; envelope-from=ann@nodkim.test; helo=mx\n"
+config(AGENT_ADDRESS="a@example.com", ALLOWED_SENDERS="ann@nodkim.test", SPF_DOMAINS="nodkim.test", SPF_RECEIVER="receive.example.net")
+c = bridge.cfg()
+check("spf: pass above the receiver's Received", bridge.spf_ok(c, mail(SPF + RCV), "ann@nodkim.test"))
+check("spf: a pass below the receiver's Received is ignored", not bridge.spf_ok(c, mail(RCV + SPF), "ann@nodkim.test"))
+check("spf: softfail rejected", not bridge.spf_ok(c, mail(SPF.replace(": pass (", ": softfail (") + RCV), "ann@nodkim.test"))
+check("spf: other receiver rejected", not bridge.spf_ok(c, mail(SPF.replace("(receive.example.net:", "(evil.net:") + RCV), "ann@nodkim.test"))
+check("spf: other envelope domain rejected", not bridge.spf_ok(c, mail(SPF.replace("envelope-from=ann@nodkim.test", "envelope-from=x@evil.test") + RCV), "ann@nodkim.test"))
+check("spf: top Received not from the receiver", not bridge.spf_ok(c, mail(SPF + RCV.replace("by receive.example.net", "by evil.net")), "ann@nodkim.test"))
+check("spf: domain not in SPF_DOMAINS", not bridge.spf_ok({**c, "SPF_DOMAINS": "other.test"}, mail(SPF + RCV), "ann@nodkim.test"))
+check("spf: off without SPF_RECEIVER", not bridge.spf_ok({**c, "SPF_RECEIVER": ""}, mail(SPF + RCV), "ann@nodkim.test"))
+
+# ADMINS: commands and model aliases only from admins; the prompt names the role
+config(AGENT_ADDRESS="a@example.com", ALLOWED_SENDERS="boss@example.com, user@example.com", ADMINS="boss@example.com",
+       MODEL="x/a", MODEL_ALIASES="grok=xai/grok", INBOX_DIR=f"{tmp}/inbox", SESSIONS_DIR=f"{tmp}/sessions")
+replies, ran = [], []
+bridge.verify = lambda c, raw, msg: ((getaddresses_first(msg)), None)
+def getaddresses_first(msg):
+    return bridge.getaddresses(msg.get_all("From", []))[0][1].lower()
+bridge.reply = lambda c, st, r, text, files=(), auto=False, sign=None: replies.append((r["sender"], text))
+bridge.command = lambda c, st, rid, r, text: text.split()[0] in ("/connect", "/model", "/models") and (ran.append(text) or True)
+def handle(sender, body):
+    raw = f"From: {sender}\nTo: a@example.com\nSubject: t\nMessage-ID: <{uuid.uuid4().hex}@x>\nDate: Mon, 21 Dec 2026 09:00:00 +0000\n\n{body}\n".encode()
+    return bridge.handle("id", raw, bridge.load_state())
+check("admins: default = all allowed", bridge.admins({"ALLOWED_SENDERS": "a@x.com"}) == {"a@x.com"})
+out = handle("user@example.com", "/model xai/grok")
+check("user: /model denied", out == "accepted: command denied" and not ran and "администратор" in replies[-1][1], (out, replies[-1:]))
+out = handle("user@example.com", "/grok do it")
+check("user: model alias denied", out == "accepted: command denied", out)
+out = handle("boss@example.com", "/models")
+check("admin: command runs", out == "accepted: command" and ran == ["/models"], (out, ran))
+out = handle("user@example.com", "Привет, сделай отчёт")
+check("user: task runs with role user", isinstance(out, tuple) and "Sender role: user" in out[1], out)
+out = handle("boss@example.com", "/grok do it")
+check("admin: alias works, role admin", isinstance(out, tuple) and "Sender role: admin" in out[1] and out[1].rstrip().endswith("do it"), out)
+
+# ADMINS fails closed; inject keeps the thread sender's role; the alias of a mail is kept on the task
+config(AGENT_ADDRESS="a@example.com", ALLOWED_SENDERS="boss@example.com, user@example.com", ADMINS="!true")
+c = bridge.cfg()
+check("admins: set but empty -> nobody", bridge.admins(c) == set() and c["ADMINS_SET"] == "1", (bridge.admins(c), c.get("ADMINS_SET")))
+config(AGENT_ADDRESS="a@example.com", ALLOWED_SENDERS="boss@example.com, user@example.com", ADMINS="boss@example.com",
+       MODEL="x/a", MODEL_ALIASES="grok=xai/grok", INBOX_DIR=f"{tmp}/inbox", SESSIONS_DIR=f"{tmp}/sessions")
+st = bridge.load_state()
+out = handle("user@example.com", "задача")
+sid = out[0]["sid"]
+st = bridge.load_state(); st["threads"]["<x@y>"] = sid; st["last"][sid] = out[0]; bridge.save_state(st)
+os.makedirs(bridge.INJECT, exist_ok=True)
+json.dump({"session": sid[:8], "text": "change the setup"}, open(os.path.join(bridge.INJECT, "1.json"), "w"))
+got = list(bridge.injected(bridge.load_state()))
+check("inject: user role kept", len(got) == 1 and "Sender role: user" in got[0][2] and "owner" not in got[0][2], got)
+handle_admin = handle("boss@example.com", "ok")   # a new thread; put the admin into the user's thread by hand
+st = bridge.load_state(); st["senders"][sid] = ["user@example.com", "boss@example.com"]; st["last"][sid] = handle_admin[0] | {"sid": sid}; bridge.save_state(st)
+json.dump({"session": sid[:8], "text": "check"}, open(os.path.join(bridge.INJECT, "2.json"), "w"))
+got = list(bridge.injected(bridge.load_state()))
+check("inject: the lowest role of the thread wins", len(got) == 1 and "Sender role: user" in got[0][2], got)
+out = handle("boss@example.com", "/grok do it")
+check("alias stored on the task", out[0].get("alias") == "grok", out[0])
+check("PMLE_STATE_DIR kept for the agent", bridge.pi_env(bridge.cfg()).get("PMLE_STATE_DIR") == os.environ["PMLE_STATE_DIR"])
+
+# A task that waits in the queue survives a restart: main() starts it again from st["queued"]
+st = bridge.load_state(); st["queued"] = {"q2": {"r": out[0], "prompt": "later mail", "t": 2}, "q1": {"r": out[0], "prompt": "the task", "t": 1}}
+st["running"] = {"r0": out[0]}; bridge.save_state(st)
+started = []
+real_turn, real_sleep, real_fetch = bridge.turn, bridge.time.sleep, dict(bridge.FETCH)
+bridge.turn = lambda st, rid, r, prompt, resume=False: started.append((rid, prompt))
+class Stop(Exception): pass
+def stop(_): raise Stop()
+bridge.time.sleep = stop
+bridge.FETCH[bridge.cfg()["MAIL_IN"]] = lambda c, st: iter(())
+try:
+    bridge.main()
+except Stop:
+    pass
+bridge.time.sleep = real_sleep
+real_sleep(0.5)   # the worker pool runs the turn
+bridge.turn = real_turn; bridge.FETCH.update(real_fetch)
+check("restart: stopped turn, then queued mail in order", started == [("r0", bridge.RESUME), ("q1", "the task"), ("q2", "later mail")], started)
+
+# Attachments: WORKSPACE is a root; a file outside every root, or a symlink out of a root, is refused at read time
+ws, out_dir = f"{tmp}/ws", tempfile.mkdtemp(prefix="pmle-out-", dir="/var/tmp")
+os.makedirs(ws, exist_ok=True)
+open(f"{ws}/r.txt", "w").write("ok"); open(f"{out_dir}/secret.txt", "w").write("secret")
+os.symlink(f"{out_dir}/secret.txt", f"{ws}/link.txt")
+roots = bridge.attach_roots({"WORKSPACE": ws})
+check("attach: file in WORKSPACE", bridge.read_attachment(f"{ws}/r.txt", roots) == b"ok")
+for name, path in (("attach: file outside the roots refused", f"{out_dir}/secret.txt"), ("attach: symlink out of WORKSPACE refused", f"{ws}/link.txt")):
+    try:
+        bridge.read_attachment(path, roots); check(name, False, "read")
+    except PermissionError:
+        check(name, True)
+shutil.rmtree(out_dir)
 
 # Postgres inbound (needs a database)
 pg = os.environ.get("PMLE_TEST_PG_URL")

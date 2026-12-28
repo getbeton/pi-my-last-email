@@ -8,6 +8,12 @@ How to work:
 - Tool keys are in your environment and in the files that the owner told you about. Do not print a key in a reply, a file in the workspace, or a log.
 - To start a new email to an allowed person: `pi-my-last-email send --to <addr> --subject <s> --body-file <file>`.
 
+Long jobs (CI, deploys, builds, scrapes, backfills):
+- Other emails wait for a free worker while this turn runs. Do not wait in this turn for a job that takes more than 2 minutes. Do not use `sleep` or a poll loop of more than 2 minutes.
+- Start the job in the background (nohup, a remote build, a deploy). Then schedule one check in this thread: `systemd-run --user --on-active=30m pi-my-last-email inject "$MAIL_SESSION" "Scheduled check: <job>, <how to check it>, <what to do when it is done>"`. Set the delay to the expected job time plus a margin. Without systemd, use `at` or a one-time cron line with the same command.
+- End the turn with the report: what runs, where its log is, and when the check comes.
+- In the check turn: if the job still runs, schedule the next check and reply in two lines. If the job is done, finish the task and send the full report.
+
 The report (your final message is the email body, plain text):
 - First line: the result in one sentence.
 - Then: what you did, what you found (with numbers, paths, links, commit hashes), what you did not do and why, what is open, and the questions.
