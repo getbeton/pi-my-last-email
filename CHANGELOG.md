@@ -9,11 +9,12 @@
 - Review fixes (Cursor Bugbot on PR #2):
   - A task that waits in the queue (after "Accepted", before a worker is free) is kept in the state file and starts again after a restart. Before, a restart lost it.
   - `ADMINS` fails closed: a value with no address (a typo, a `!command` that prints nothing) makes nobody an admin, not everybody.
-  - An injected turn (`pi-my-last-email inject`, also when the agent scheduled it) names the thread sender and carries that sender's role. It no longer says "Message from the owner".
+  - An injected turn (`pi-my-last-email inject`, also when the agent scheduled it) names the senders of the thread and carries the lowest role among them. It no longer says "Message from the owner".
+  - After a restart, the turns of one thread run in one worker in order: the stopped turn first, then the queued mail by arrival time.
   - The model alias of a mail stays with its task. A later alias in the same thread does not change a task that already waits.
   - The agent env keeps `PMLE_CONFIG_DIR`, `PMLE_DATA_DIR` and `PMLE_STATE_DIR`, so `inject` from the agent finds a service with a custom state folder.
 - Known, not fixed: commands (`/connect claude`) and send retries run in the poll loop and can delay intake for minutes; an injected report goes to the last sender of the thread.
-- Tests: units 41 checks (SPF, ADMINS, attachment, inject role, queue restart), e2e 41 checks.
+- Tests: units 42 checks (SPF, ADMINS, attachment, inject role, queue restart order), e2e 41 checks.
 
 ## [0.2.3] - 2026-12-17
 

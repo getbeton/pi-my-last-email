@@ -143,12 +143,18 @@ os.makedirs(bridge.INJECT, exist_ok=True)
 json.dump({"session": sid[:8], "text": "change the setup"}, open(os.path.join(bridge.INJECT, "1.json"), "w"))
 got = list(bridge.injected(bridge.load_state()))
 check("inject: user role kept", len(got) == 1 and "Sender role: user" in got[0][2] and "owner" not in got[0][2], got)
+handle_admin = handle("boss@example.com", "ok")   # a new thread; put the admin into the user's thread by hand
+st = bridge.load_state(); st["senders"][sid] = ["user@example.com", "boss@example.com"]; st["last"][sid] = handle_admin[0] | {"sid": sid}; bridge.save_state(st)
+json.dump({"session": sid[:8], "text": "check"}, open(os.path.join(bridge.INJECT, "2.json"), "w"))
+got = list(bridge.injected(bridge.load_state()))
+check("inject: the lowest role of the thread wins", len(got) == 1 and "Sender role: user" in got[0][2], got)
 out = handle("boss@example.com", "/grok do it")
 check("alias stored on the task", out[0].get("alias") == "grok", out[0])
 check("PMLE_STATE_DIR kept for the agent", bridge.pi_env(bridge.cfg()).get("PMLE_STATE_DIR") == os.environ["PMLE_STATE_DIR"])
 
 # A task that waits in the queue survives a restart: main() starts it again from st["queued"]
-st = bridge.load_state(); st["queued"] = {"q1": {"r": out[0], "prompt": "the task", "t": 1}}; st["running"] = {}; bridge.save_state(st)
+st = bridge.load_state(); st["queued"] = {"q2": {"r": out[0], "prompt": "later mail", "t": 2}, "q1": {"r": out[0], "prompt": "the task", "t": 1}}
+st["running"] = {"r0": out[0]}; bridge.save_state(st)
 started = []
 real_turn, real_sleep, real_fetch = bridge.turn, bridge.time.sleep, dict(bridge.FETCH)
 bridge.turn = lambda st, rid, r, prompt, resume=False: started.append((rid, prompt))
@@ -163,7 +169,7 @@ except Stop:
 bridge.time.sleep = real_sleep
 real_sleep(0.5)   # the worker pool runs the turn
 bridge.turn = real_turn; bridge.FETCH.update(real_fetch)
-check("queued task restarted after a restart", started == [("q1", "the task")], started)
+check("restart: stopped turn, then queued mail in order", started == [("r0", bridge.RESUME), ("q1", "the task"), ("q2", "later mail")], started)
 
 # Attachments: WORKSPACE is a root; a file outside every root, or a symlink out of a root, is refused at read time
 ws, out_dir = f"{tmp}/ws", tempfile.mkdtemp(prefix="pmle-out-", dir="/var/tmp")

@@ -172,7 +172,7 @@ def log(**rec):
 def load_state():
     st = json.load(open(STATE)) if os.path.exists(STATE) else {}
     st.setdefault("since", time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime()))
-    for k, v in {"seen": [], "msgids": [], "threads": {}, "running": {}, "last": {}, "models": {}, "replay": {}, "queued": {}}.items():
+    for k, v in {"seen": [], "msgids": [], "threads": {}, "running": {}, "last": {}, "models": {}, "replay": {}, "queued": {}, "senders": {}}.items():
         st.setdefault(k, v)
     for k in st.pop("msgids"):   # older state: a list; now Message-ID / signature -> time first seen
         st["replay"].setdefault(k, time.time())
@@ -1072,6 +1072,8 @@ def handle(rid, raw, st):
         model=st["models"].get(sid, "default"))
     with lock:
         st["last"][sid] = r
+        if r["sender"] not in st["senders"].setdefault(sid, []):
+            st["senders"][sid].append(r["sender"])
     return (r, prompt)   # main() runs the turn in the worker pool; the check and the Accepted reply do not wait for a free worker
 
 
@@ -1097,9 +1099,13 @@ def injected(st):
             log(event="inject_error", file=name, error=f"{type(x).__name__}: {x}")
             continue
         log(event="inject", session=sid, file=name, text=j["text"][:300])
-        # the agent itself can schedule an inject: the text keeps the role of the thread's sender, not "owner"
+        # The agent itself can schedule an inject, so it is not "the owner". Its role is the lowest role of all senders of
+        # the thread: a check that a user turn scheduled stays a user check after an admin writes in the same thread.
+        c = cfg()
+        senders = st["senders"].get(sid) or [r["sender"]]
+        low = next((x for x in senders if x not in admins(c)), senders[0])
         yield f"inject-{name}", r, ("Message typed in a shell on this server or scheduled by the agent in this thread (not an email). "
-                                    f"Thread sender: {r['sender']}\n{role_line(cfg(), r['sender'])}\n{j['text']}")
+                                    f"Thread senders: {', '.join(senders)}\n{role_line(c, low)}\n{j['text']}")
 
 
 def main():
@@ -1140,12 +1146,25 @@ def main():
             result = "accepted"
         pg_result(cfg(), rid, result)
 
+    # After a restart: per thread, the stopped turn first, then the queued mail in arrival order, in one worker job,
+    # so that two workers cannot take the turns of one thread out of order.
+    jobs = {}
     for rid, r in list(st["running"].items()):
         log(event="resume", session=r["sid"], subject=r["subject"])
-        guarded(turn, rid, st, rid, r, RESUME, True)
+        jobs.setdefault(r["sid"], []).append((rid, r, RESUME, True))
     for rid, q in sorted(st["queued"].items(), key=lambda x: x[1].get("t", 0)):
         log(event="requeue", session=q["r"]["sid"], subject=q["r"]["subject"])
-        guarded(turn, rid, st, rid, q["r"], q["prompt"])
+        jobs.setdefault(q["r"]["sid"], []).append((rid, q["r"], q["prompt"], False))
+
+    def in_order(items):
+        for rid, r, prompt, resume in items:
+            try:
+                turn(st, rid, r, prompt, resume)
+            except Exception as x:   # one bad turn must not stop the next turns of the thread
+                log(event="error", id=rid, error=f"{type(x).__name__}: {x}")
+                notify(cfg(), f"pi-my-last-email error on {rid}: {type(x).__name__}: {x}")
+    for sid, items in jobs.items():
+        guarded(in_order, sid, items)
     if st["running"]:
         notify(c, f"pi-my-last-email restarted; it continues {len(st['running'])} stopped turns: "
                + "; ".join(r["subject"] for r in st["running"].values()))
