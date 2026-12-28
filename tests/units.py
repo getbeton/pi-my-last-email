@@ -129,6 +129,42 @@ check("user: task runs with role user", isinstance(out, tuple) and "Sender role:
 out = handle("boss@example.com", "/grok do it")
 check("admin: alias works, role admin", isinstance(out, tuple) and "Sender role: admin" in out[1] and out[1].rstrip().endswith("do it"), out)
 
+# ADMINS fails closed; inject keeps the thread sender's role; the alias of a mail is kept on the task
+config(AGENT_ADDRESS="a@example.com", ALLOWED_SENDERS="boss@example.com, user@example.com", ADMINS="!true")
+c = bridge.cfg()
+check("admins: set but empty -> nobody", bridge.admins(c) == set() and c["ADMINS_SET"] == "1", (bridge.admins(c), c.get("ADMINS_SET")))
+config(AGENT_ADDRESS="a@example.com", ALLOWED_SENDERS="boss@example.com, user@example.com", ADMINS="boss@example.com",
+       MODEL="x/a", MODEL_ALIASES="grok=xai/grok", INBOX_DIR=f"{tmp}/inbox", SESSIONS_DIR=f"{tmp}/sessions")
+st = bridge.load_state()
+out = handle("user@example.com", "задача")
+sid = out[0]["sid"]
+st = bridge.load_state(); st["threads"]["<x@y>"] = sid; st["last"][sid] = out[0]; bridge.save_state(st)
+os.makedirs(bridge.INJECT, exist_ok=True)
+json.dump({"session": sid[:8], "text": "change the setup"}, open(os.path.join(bridge.INJECT, "1.json"), "w"))
+got = list(bridge.injected(bridge.load_state()))
+check("inject: user role kept", len(got) == 1 and "Sender role: user" in got[0][2] and "owner" not in got[0][2], got)
+out = handle("boss@example.com", "/grok do it")
+check("alias stored on the task", out[0].get("alias") == "grok", out[0])
+check("PMLE_STATE_DIR kept for the agent", bridge.pi_env(bridge.cfg()).get("PMLE_STATE_DIR") == os.environ["PMLE_STATE_DIR"])
+
+# A task that waits in the queue survives a restart: main() starts it again from st["queued"]
+st = bridge.load_state(); st["queued"] = {"q1": {"r": out[0], "prompt": "the task", "t": 1}}; st["running"] = {}; bridge.save_state(st)
+started = []
+real_turn, real_sleep, real_fetch = bridge.turn, bridge.time.sleep, dict(bridge.FETCH)
+bridge.turn = lambda st, rid, r, prompt, resume=False: started.append((rid, prompt))
+class Stop(Exception): pass
+def stop(_): raise Stop()
+bridge.time.sleep = stop
+bridge.FETCH[bridge.cfg()["MAIL_IN"]] = lambda c, st: iter(())
+try:
+    bridge.main()
+except Stop:
+    pass
+bridge.time.sleep = real_sleep
+real_sleep(0.5)   # the worker pool runs the turn
+bridge.turn = real_turn; bridge.FETCH.update(real_fetch)
+check("queued task restarted after a restart", started == [("q1", "the task")], started)
+
 # Attachments: WORKSPACE is a root; a file outside every root, or a symlink out of a root, is refused at read time
 ws, out_dir = f"{tmp}/ws", tempfile.mkdtemp(prefix="pmle-out-", dir="/var/tmp")
 os.makedirs(ws, exist_ok=True)

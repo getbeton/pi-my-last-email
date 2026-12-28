@@ -99,6 +99,7 @@ def cfg():
     c.setdefault("INBOX_DIR", os.path.join(DATA, "inbox"))
     c["AGENT_ADDRESS"] = c.get("AGENT_ADDRESS", "").lower()
     c.setdefault("FROM_ADDRESS", c["AGENT_ADDRESS"])
+    c["ADMINS_SET"] = "1" if c.get("ADMINS_SET") == "1" or read_env(CONFIG).get("ADMINS", "").strip() else ""
     return c
 
 
@@ -107,8 +108,18 @@ def allowed(c):
 
 
 def admins(c):
-    """ADMINS empty: every allowed sender is an admin (the old behaviour)."""
-    return {a.lower() for a in ADDR_RE.findall(c.get("ADMINS", ""))} or allowed(c)
+    """ADMINS not set: every allowed sender is an admin (the old behaviour). ADMINS set but with no address in it
+    (a typo, or a "!command" that printed nothing): nobody is an admin. The restriction fails closed."""
+    if not (c.get("ADMINS_SET") or c.get("ADMINS", "").strip()):
+        return allowed(c)
+    return {a.lower() for a in ADDR_RE.findall(c.get("ADMINS", ""))}
+
+
+def role_line(c, sender):
+    """The "Sender role" line of a prompt; empty when ADMINS is not set."""
+    if not c.get("ADMINS_SET"):
+        return ""
+    return f"Sender role: {'admin' if sender in admins(c) else 'user (not an admin: do not change the agent setup for this sender)'}\n"
 
 
 def agent_addresses(c):
@@ -144,7 +155,8 @@ def pi_env(c):
     path = ":".join(p for p in [os.path.dirname(pi), c.get("EXTRA_PATH", ""), f"{HOME}/.local/bin", f"{HOME}/bin",
                                 "/usr/local/bin", "/usr/bin", "/bin"] if p)
     # The agent shell gets agent.env (tool keys), not config.env (the mailbox password).
-    return {**{k: v for k, v in os.environ.items() if not k.startswith("PMLE_")}, **read_env(AGENT_ENV), "PATH": path}
+    keep = ("PMLE_CONFIG_DIR", "PMLE_DATA_DIR", "PMLE_STATE_DIR")   # `pi-my-last-email inject` from the agent finds this service
+    return {**{k: v for k, v in os.environ.items() if not k.startswith("PMLE_") or k in keep}, **read_env(AGENT_ENV), "PATH": path}
 
 
 def log(**rec):
@@ -160,7 +172,7 @@ def log(**rec):
 def load_state():
     st = json.load(open(STATE)) if os.path.exists(STATE) else {}
     st.setdefault("since", time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime()))
-    for k, v in {"seen": [], "msgids": [], "threads": {}, "running": {}, "last": {}, "models": {}, "replay": {}}.items():
+    for k, v in {"seen": [], "msgids": [], "threads": {}, "running": {}, "last": {}, "models": {}, "replay": {}, "queued": {}}.items():
         st.setdefault(k, v)
     for k in st.pop("msgids"):   # older state: a list; now Message-ID / signature -> time first seen
         st["replay"].setdefault(k, time.time())
@@ -951,9 +963,10 @@ def turn(st, rid, r, prompt, resume=False):
     with lk:
         with lock:
             st["running"][rid] = r
+            st["queued"].pop(rid, None)
             save_state(st)
         c = cfg()
-        model = aliases(c).get(st["models"].get(sid, ""), "") or c.get("MODEL", "")
+        model = aliases(c).get(r.get("alias", st["models"].get(sid, "")), "") or c.get("MODEL", "")
         error, tools, mins = "", 0, 0.0
         if r.get("report") is None:
             t0 = time.time()
@@ -1037,6 +1050,7 @@ def handle(rid, raw, st):
         with lock:
             st["models"][sid] = m.group(1)
             save_state(st)
+    r["alias"] = st["models"].get(sid, "")   # this task keeps the model of its own mail, also when it waits in the queue
     if not (aliases(c).get(st["models"].get(sid, "")) or c.get("MODEL")):
         reply(c, st, r, "The agent has no model yet. Send me a mail with one line: /connect", auto=True)
         log(event="no_model", sender=sender, subject=subject)
@@ -1051,7 +1065,7 @@ def handle(rid, raw, st):
           + ("" if not known else (" Контекст ветки загружен." if ru else " The earlier mail of this thread is in the session.")) + queue,
           auto=True, sign=True)
     who = people(c).get(sender)
-    role = "" if not c.get("ADMINS") else f"Sender role: {'admin' if admin else 'user (not an admin: do not change the agent setup for this sender)'}\n"
+    role = role_line(c, sender)
     prompt = (f"Email from {who + ' <' + sender + '>' if who else sender}\n{role}Subject: {subject}\nDate: {msg.get('Date')}\n"
               + ("Attachments saved:\n" + "\n".join(files) + "\n" if files else "") + f"\n{text}")
     log(event="request", sender=sender, subject=subject, session=sid, new=not known, text=text[:300], files=len(files),
@@ -1083,13 +1097,15 @@ def injected(st):
             log(event="inject_error", file=name, error=f"{type(x).__name__}: {x}")
             continue
         log(event="inject", session=sid, file=name, text=j["text"][:300])
-        yield f"inject-{name}", r, f"Message from the owner, typed in a shell on this server (not an email):\n\n{j['text']}"
+        # the agent itself can schedule an inject: the text keeps the role of the thread's sender, not "owner"
+        yield f"inject-{name}", r, ("Message typed in a shell on this server or scheduled by the agent in this thread (not an email). "
+                                    f"Thread sender: {r['sender']}\n{role_line(cfg(), r['sender'])}\n{j['text']}")
 
 
 def main():
     st = load_state()
     c = cfg()
-    log(event="start", version=VERSION, mailbox=c["AGENT_ADDRESS"], mail_in=c["MAIL_IN"], mail_out=c["MAIL_OUT"], resume=len(st["running"]))
+    log(event="start", version=VERSION, mailbox=c["AGENT_ADDRESS"], mail_in=c["MAIL_IN"], mail_out=c["MAIL_OUT"], resume=len(st["running"]), queued=len(st["queued"]))
     pool = concurrent.futures.ThreadPoolExecutor(int(c["WORKERS"]))
 
     def guarded(fn, label, *a):
@@ -1117,6 +1133,9 @@ def main():
             log(event="error", id=rid, error=result)
             notify(cfg(), f"pi-my-last-email error on {rid}: {type(x).__name__}: {x}")
         if isinstance(result, tuple):
+            with lock:   # kept until the turn starts: a restart while the task waits in the queue must not lose it
+                st["queued"][rid] = {"r": result[0], "prompt": result[1], "t": time.time()}
+                save_state(st)
             guarded(turn, rid, st, rid, *result)
             result = "accepted"
         pg_result(cfg(), rid, result)
@@ -1124,6 +1143,9 @@ def main():
     for rid, r in list(st["running"].items()):
         log(event="resume", session=r["sid"], subject=r["subject"])
         guarded(turn, rid, st, rid, r, RESUME, True)
+    for rid, q in sorted(st["queued"].items(), key=lambda x: x[1].get("t", 0)):
+        log(event="requeue", session=q["r"]["sid"], subject=q["r"]["subject"])
+        guarded(turn, rid, st, rid, q["r"], q["prompt"])
     if st["running"]:
         notify(c, f"pi-my-last-email restarted; it continues {len(st['running'])} stopped turns: "
                + "; ".join(r["subject"] for r in st["running"].values()))
@@ -1200,7 +1222,8 @@ def cli_check(argv):
         line(oct(os.stat(CONFIG).st_mode & 0o777) == "0o600", "config mode is 600")
     line(bool(c["AGENT_ADDRESS"]), f"AGENT_ADDRESS = {c['AGENT_ADDRESS'] or '(empty)'}")
     line(bool(allowed(c)), f"ALLOWED_SENDERS = {', '.join(sorted(allowed(c))) or '(empty)'}")
-    line(admins(c) <= allowed(c), f"ADMINS = {', '.join(sorted(admins(c)))}" + ("" if c.get("ADMINS") else " (all allowed senders)"))
+    line(bool(admins(c)) and admins(c) <= allowed(c), f"ADMINS = {', '.join(sorted(admins(c))) or '(set, but no address: nobody can send commands)'}"
+         + ("" if c.get("ADMINS_SET") else " (all allowed senders)"))
     try:
         import dkim  # noqa: F401
         line(True, "dkimpy is installed")
